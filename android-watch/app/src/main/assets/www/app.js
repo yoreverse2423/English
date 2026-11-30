@@ -14,6 +14,14 @@
   const GITHUB_SYNC_PREFS_KEY = 'bcz_github_sync_prefs';
   const GITHUB_REPO = 'yoreverse2423/English';
   const GITHUB_PROGRESS_PATH = 'data/progress.json';
+  // DeepSeek 改词：回档包单独存放，避免把主学习数据撑爆。
+  const LEXICON_EDIT_PACKS_KEY = 'bcz_lexicon_edit_packs_v1';
+  const LEXICON_EDIT_DIR = 'data/lexicon-edits/';
+  const LEXICON_EDIT_PACK_LIMIT = 20;
+  const LEXICON_GROUP_WORD_MAX = 500;
+  const LEXICON_CUSTOM_WORD_MAX = 50;
+  const LEXICON_EDIT_REQUEST_MAX = 2000;
+  const LEXICON_EDIT_OPS_MAX = 20;
   // bot 只写这个文件；App 只读，不随「上传进度」写回，避免覆盖英语bot 的布置。
   const GITHUB_ASSIGNMENTS_PATH = 'data/bot-assignments.json';
   const GITHUB_RAW_BASE = 'https://raw.githubusercontent.com/' + GITHUB_REPO + '/main/';
@@ -74,7 +82,7 @@
   const MAX_DAILY_NEW = 200;
   const BROWSE_PAGE_SIZE = 50;
   const WEEKDAY_NAMES = ['日', '一', '二', '三', '四', '五', '六'];
-  const ROUTES = ['home', 'study', 'browse', 'review', 'reading', 'stats', 'settings', 'books'];
+  const ROUTES = ['home', 'study', 'browse', 'review', 'reading', 'stats', 'settings', 'books', 'lexicon-edit'];
   const PAGE_TITLES = {
     home: '小单词机 · 背单词',
     study: '学习 · 小单词机',
@@ -83,7 +91,8 @@
     reading: '每日阅读 · 小单词机',
     stats: '统计 · 小单词机',
     settings: '设置 · 小单词机',
-    books: '选择词书 · 小单词机'
+    books: '选择词书 · 小单词机',
+    'lexicon-edit': 'DeepSeek 改词 · 小单词机'
   };
 
   // 自定义词统一放进虚拟的“自定义”册，方便和内置词书一起选择。
@@ -138,7 +147,8 @@
     stats: document.getElementById('view-stats'),
     reading: document.getElementById('view-reading'),
     settings: document.getElementById('view-settings'),
-    books: document.getElementById('view-books')
+    books: document.getElementById('view-books'),
+    'lexicon-edit': document.getElementById('view-lexicon-edit')
   };
   const tabbarEl = document.getElementById('tabbar');
   const toastEl = document.getElementById('toast');
@@ -206,6 +216,18 @@
   let readingEnrichPending = '';
   // 阅读查词索引：覆盖全部词条与 forms，查词不再受词书选择影响。
   let readingWordIndex = null;
+  // DeepSeek 改词页：输入、预览、应用进度与本地回档包。
+  let lexiconEditInput = '';
+  let lexiconEditBusy = false;
+  let lexiconEditError = '';
+  let lexiconEditPreview = null;
+  let lexiconEditApplyBusy = false;
+  let lexiconEditApply = null;
+  let lexiconEditRollbackTarget = '';
+  let lexiconEditRollbackProgress = false;
+  let lexiconEditUploadingId = '';
+  let lexiconEditPackWriteWarned = false;
+  let lexiconEditPacks = null;
 
   /* ---------- 基础工具 ---------- */
 
@@ -3245,8 +3267,12 @@
             '<h2 class="browse-groups-title" id="browse-groups-title">我的分组</h2>' +
             '<p class="browse-groups-desc">把任意词加进一个或多个分组；到「选择词书」勾选分组后，学新词会从这些分组抽取。</p>' +
           '</div>' +
-          '<button class="btn btn-secondary browse-group-new" type="button" data-action="group-create">' +
-            icon('plus', 15) + '新建分组</button>' +
+          '<div class="browse-groups-actions">' +
+            '<button class="btn btn-secondary browse-group-edit" type="button" data-nav="lexicon-edit">' +
+              icon('sparkle', 15) + 'DeepSeek 改词</button>' +
+            '<button class="btn btn-secondary browse-group-new" type="button" data-action="group-create">' +
+              icon('plus', 15) + '新建分组</button>' +
+          '</div>' +
         '</div>';
 
     if (!state.userGroups.length) {
@@ -4390,8 +4416,11 @@
       message.indexOf('already up-to-date') !== -1;
   }
 
-  function githubContents(method, token, body) {
-    return fetch('https://api.github.com/repos/' + GITHUB_REPO + '/contents/' + GITHUB_PROGRESS_PATH, {
+  // 可指定仓库路径的 Contents API；进度上传仍由 githubContents 包一层。
+  function githubContentsAt(path, method, token, body) {
+    const cleanPath = String(path || '').replace(/^\/+/, '');
+    const urlPath = cleanPath.split('/').map(encodeURIComponent).join('/');
+    return fetch('https://api.github.com/repos/' + GITHUB_REPO + '/contents/' + urlPath, {
       method: method,
       headers: {
         Accept: 'application/vnd.github+json',
@@ -4416,6 +4445,11 @@
       if (error && error.message && error.message.indexOf('上传失败') === 0) throw error;
       throw new Error('上传失败：无法连接 GitHub，请检查网络后再试。');
     });
+  }
+
+  // 保留原有调用方式：进度文件路径写死在这里，避免影响学习进度同步。
+  function githubContents(method, token, body) {
+    return githubContentsAt(GITHUB_PROGRESS_PATH, method, token, body);
   }
 
   function putProgressFile(token, content, attempt) {
@@ -5866,6 +5900,1572 @@
     return added.length;
   }
 
+  /* ---------- DeepSeek 改词 ---------- */
+
+  function cloneJson(value) {
+    try {
+      return JSON.parse(JSON.stringify(value));
+    } catch (error) {
+      return null;
+    }
+  }
+
+  function safeLexiconPackId(value) {
+    const id = toText(value);
+    return /^[A-Za-z0-9-]+$/.test(id) ? id : '';
+  }
+
+  function captureLexiconSnapshot() {
+    return {
+      userGroups: cloneJson(state.userGroups) || [],
+      customWords: cloneJson(state.customWords) || []
+    };
+  }
+
+  function captureLexiconProgressSnapshot() {
+    return {
+      progress: cloneJson(state.progress) || {},
+      daily: cloneJson(state.daily) || {},
+      selectedUnits: Array.isArray(state.selectedUnits) ? state.selectedUnits.slice() : null
+    };
+  }
+
+  function sanitizeLexiconSnapshot(raw) {
+    const source = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+    return {
+      userGroups: sanitizeUserGroups(source.userGroups),
+      customWords: sanitizeCustomWords(source.customWords)
+    };
+  }
+
+  function sanitizeLexiconOps(raw) {
+    if (!Array.isArray(raw)) return [];
+    function stringList(value, max) {
+      return (Array.isArray(value) ? value : []).map(toText).filter(Boolean).slice(0, max || 1000);
+    }
+    return raw.slice(0, 60).map(function (item) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) return null;
+      const customWords = (Array.isArray(item.customWords) ? item.customWords : [])
+        .slice(0, LEXICON_CUSTOM_WORD_MAX)
+        .map(function (word) {
+          if (!word || typeof word !== 'object') return null;
+          const spelling = toText(word.w);
+          return spelling ? { w: spelling, cn: toText(word.cn).slice(0, 120) } : null;
+        })
+        .filter(Boolean);
+      return {
+        op: toText(item.op),
+        groupId: toText(item.groupId),
+        groupName: toText(item.groupName).slice(0, USER_GROUP_NAME_MAX),
+        newName: toText(item.newName).slice(0, USER_GROUP_NAME_MAX),
+        words: stringList(item.words),
+        missing: stringList(item.missing, 200),
+        generateWords: stringList(item.generateWords, LEXICON_CUSTOM_WORD_MAX),
+        invalidCustomWords: stringList(item.invalidCustomWords, LEXICON_CUSTOM_WORD_MAX),
+        customWords: customWords,
+        created: Boolean(item.created),
+        groupWordCount: Math.max(0, toInteger(item.groupWordCount, 0)),
+        addedCount: Math.max(0, toInteger(item.addedCount, 0)),
+        removedCount: Math.max(0, toInteger(item.removedCount, 0)),
+        duplicateCount: Math.max(0, toInteger(item.duplicateCount, 0)),
+        truncatedCount: Math.max(0, toInteger(item.truncatedCount, 0)),
+        note: toText(item.note).slice(0, 300)
+      };
+    }).filter(function (item) {
+      return Boolean(item && item.op);
+    });
+  }
+
+  function sanitizeLexiconPack(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const id = safeLexiconPackId(raw.id);
+    const createdAt = toTimestamp(raw.createdAt);
+    if (!id || !createdAt) return null;
+
+    // 正常会话里「applying」只存在几毫秒；若读到时仍是它，说明上次中断，
+    // 按「已应用」处理，让用户仍能用「未改」包回档。
+    const status = raw.status === 'rolled-back' ? 'rolled-back' : 'applied';
+    const progressBefore = raw.progressBefore && typeof raw.progressBefore === 'object'
+      ? {
+          progress: sanitizeProgress(raw.progressBefore.progress),
+          daily: sanitizeDaily(raw.progressBefore.daily),
+          selectedUnits: sanitizeSelectedUnits(raw.progressBefore.selectedUnits)
+        }
+      : null;
+    const uploadPath = toText(raw.uploadedPath);
+    const generationFailures = (Array.isArray(raw.generationFailures) ? raw.generationFailures : [])
+      .slice(0, LEXICON_CUSTOM_WORD_MAX)
+      .map(function (item) {
+        if (!item || typeof item !== 'object') return null;
+        const word = toText(item.word);
+        if (!word) return null;
+        return { word: word, message: toText(item.message).slice(0, 180) || '生成失败' };
+      })
+      .filter(Boolean);
+
+    return {
+      id: id,
+      createdAt: createdAt,
+      request: redactSecretText(toText(raw.request)).slice(0, LEXICON_EDIT_REQUEST_MAX),
+      summary: redactSecretText(toText(raw.summary)).slice(0, 160),
+      status: status,
+      rolledBackAt: toTimestamp(raw.rolledBackAt) || 0,
+      uploadedAt: toTimestamp(raw.uploadedAt) || 0,
+      uploadedPath: uploadPath.indexOf(LEXICON_EDIT_DIR) === 0 ? uploadPath : '',
+      before: sanitizeLexiconSnapshot(raw.before),
+      after: raw.after ? sanitizeLexiconSnapshot(raw.after) : null,
+      progressBefore: progressBefore,
+      ops: sanitizeLexiconOps(raw.ops),
+      addedCustomWords: sanitizeCustomWords(raw.addedCustomWords),
+      updatedCustomWords: sanitizeCustomWords(raw.updatedCustomWords),
+      generationFailures: generationFailures
+    };
+  }
+
+  function getLexiconEditPacks() {
+    if (lexiconEditPacks) return lexiconEditPacks;
+    lexiconEditPacks = [];
+    try {
+      const raw = window.localStorage.getItem(LEXICON_EDIT_PACKS_KEY);
+      const parsed = raw ? JSON.parse(raw) : [];
+      (Array.isArray(parsed) ? parsed : []).forEach(function (item) {
+        const pack = sanitizeLexiconPack(item);
+        if (pack) lexiconEditPacks.push(pack);
+      });
+    } catch (error) {
+      console.warn('读取改词回档包失败：', error);
+      lexiconEditPacks = [];
+    }
+    lexiconEditPacks = lexiconEditPacks.slice(0, LEXICON_EDIT_PACK_LIMIT);
+    return lexiconEditPacks;
+  }
+
+  function persistLexiconEditPacks(packs) {
+    if (!storageEnabled) {
+      throw new Error('浏览器禁用了本地存储，无法保存回档包。');
+    }
+    const next = (Array.isArray(packs) ? packs : []).slice(0, LEXICON_EDIT_PACK_LIMIT);
+    try {
+      window.localStorage.setItem(LEXICON_EDIT_PACKS_KEY, JSON.stringify(next));
+    } catch (error) {
+      console.warn('保存改词回档包失败：', error);
+      throw new Error('本地存储空间不足，未能保存回档包。请先清理空间后再试。');
+    }
+    lexiconEditPacks = next;
+    return next;
+  }
+
+  function getLexiconEditPack(packId) {
+    const id = toText(packId);
+    if (!id) return null;
+    const packs = getLexiconEditPacks();
+    for (let index = 0; index < packs.length; index += 1) {
+      if (packs[index].id === id) return packs[index];
+    }
+    return null;
+  }
+
+  function addLexiconEditPack(pack) {
+    const packs = getLexiconEditPacks().slice();
+    packs.unshift(pack);
+    return persistLexiconEditPacks(packs.slice(0, LEXICON_EDIT_PACK_LIMIT));
+  }
+
+  function saveLexiconEditPack(pack) {
+    if (!pack) return;
+    const packs = getLexiconEditPacks();
+    const index = packs.findIndex(function (item) {
+      return item.id === pack.id;
+    });
+    if (index === -1) packs.unshift(pack);
+    else packs[index] = pack;
+    return persistLexiconEditPacks(packs);
+  }
+
+  function lexiconPackTimeText(timestamp) {
+    const formatted = formatShanghai(timestamp);
+    return formatted
+      ? formatted.slice(0, 16).replace('T', ' ') + '（北京时间）'
+      : '时间未知';
+  }
+
+  function lexiconStateSignature() {
+    return JSON.stringify({
+      groups: state.userGroups.map(function (group) {
+        return [group.id, group.name, group.wordIds];
+      }),
+      custom: state.customWords.map(function (word) {
+        return wordKey(word);
+      })
+    });
+  }
+
+  // 用户或模型偶尔会把密钥粘进原话；存盘和上传前先做一次明显密钥形态的脱敏。
+  function redactSecretText(value) {
+    return String(value || '')
+      .replace(/sk-[A-Za-z0-9_\-]{16,}/g, 'sk-…')
+      .replace(/github_pat_[A-Za-z0-9_]{8,}/g, 'github_pat_…')
+      .replace(/\bgh[pousr]_[A-Za-z0-9]{16,}\b/g, 'gh…');
+  }
+
+  // 下载或上传前对整份数据包做一次脱敏，防止用户把密钥粘进分组名、词条或备注。
+  function redactExportPayload(payload) {
+    try {
+      return JSON.parse(redactSecretText(JSON.stringify(payload)));
+    } catch (error) {
+      return payload;
+    }
+  }
+
+  function normalizeLexiconRequest(raw) {
+    return redactSecretText(toText(raw).replace(/\s+/g, ' ')).slice(0, LEXICON_EDIT_REQUEST_MAX);
+  }
+
+  function lexiconContextText() {
+    const wordMap = getWordData().map;
+    const groupLines = state.userGroups.map(function (group) {
+      const examples = [];
+      group.wordIds.forEach(function (wordId) {
+        if (examples.length >= 4) return;
+        const word = wordMap.get(wordId);
+        if (word) examples.push(redactSecretText(word.w));
+      });
+      return '- ' + group.id + ' | ' + redactSecretText(group.name) + ' | ' + getUserGroupWordCount(group) + ' 词' +
+        (examples.length ? ' | 例词：' + examples.join(', ') : '');
+    }).join('\n') || '（还没有分组）';
+
+    const bookLines = getBooks().map(function (book) {
+      if (book.id === USER_GROUP_BOOK_ID) return '';
+      let total = 0;
+      book.units.forEach(function (unit) {
+        total += unit.n;
+      });
+      const unitLines = book.units.map(function (unit) {
+        return '  - ' + unit.id + ' | ' + unit.title + ' | ' + unit.n + ' 词';
+      }).join('\n');
+      return '- ' + book.id + ' | ' + book.name + ' | ' + book.units.length + ' 单元 | ' + total + ' 词\n' + unitLines;
+    }).filter(Boolean).join('\n');
+
+    return '现有分组：\n' + groupLines +
+      '\n\n词书与单元：\n' + bookLines +
+      '\n\n自定义词：' + state.customWords.length + ' 个。';
+  }
+
+  function buildLexiconEditMessages(request, isRetry) {
+    const system = '你是小单词机的词库整理助手。只输出一个 JSON 对象，不要使用 Markdown 代码块，不要附加解释。只调整自建分组和自定义词，不要修改内置词库或学习进度。';
+    let user = '用户要求：\n' + request + '\n\n' + lexiconContextText() + '\n\n' +
+      '请把要求转成改动，只返回：{"summary":"一句中文概括","ops":[...]}。\n' +
+      '分组用 groupId 或 name 定位；找不到目标分组时，addWordsToGroup 可以按 name 新建。\n' +
+      '支持的 op：\n' +
+      '1. {"op":"createGroup","name":"分组名","words":["英文拼写"],"bookIds":[],"unitIds":[]}\n' +
+      '2. {"op":"renameGroup","groupId":"ug:1","name":"原分组名","newName":"新分组名"}\n' +
+      '3. {"op":"deleteGroup","groupId":"ug:1","name":"分组名"}\n' +
+      '4. {"op":"addWordsToGroup","groupId":"ug:1","name":"分组名","words":[],"bookIds":[],"unitIds":[]}\n' +
+      '5. {"op":"removeWordsFromGroup","groupId":"ug:1","name":"分组名","words":[],"bookIds":[],"unitIds":[]}\n' +
+      '6. {"op":"addCustomWords","words":[{"w":"英文单词","ph":"","pos":"","cn":"中文释义","freq":"中"}]} 也可以只给英文拼写字符串。\n' +
+      'words 用英文拼写，本地会解析成词库记录；bookIds / unitIds 用上面列出的 id，由本地取出该册或单元的词。\n' +
+      '不要编造不存在的分组 id；单个分组最多 500 个词。无法完成时返回空 ops，并在 summary 里说明原因。';
+    if (isRetry) {
+      user += '\n\n上一次输出无法解析成合法 JSON。这次只输出一个合法 JSON 对象，不要代码块或解释。';
+    }
+    return [
+      { role: 'system', content: system },
+      { role: 'user', content: user }
+    ];
+  }
+
+  function invalidLexiconEditError(message) {
+    const error = new Error(message || '模型返回的内容无法解析，请再试一次。');
+    error.code = 'invalid-json';
+    return error;
+  }
+
+  function invalidLexiconOpError(message) {
+    const error = new Error(message || '模型返回了不支持的改动类型，请重新生成预览。');
+    error.code = 'invalid-op';
+    return error;
+  }
+
+  function requestDeepseekLexiconEdit(request, isRetry) {
+    const model = readDeepseekModel();
+    const body = {
+      model: model,
+      messages: buildLexiconEditMessages(request, isRetry)
+    };
+    if (model !== 'deepseek-reasoner') {
+      body.temperature = 0.2;
+    }
+    // deepseek-flash / deepseek-chat 均开 JSON mode；reasoner 不用。
+    if (model !== 'deepseek-reasoner') body.response_format = { type: 'json_object' };
+    return requestDeepseek(body).then(function (data) {
+      const content = deepseekContent(data);
+      let parsed;
+      try {
+        parsed = content && typeof content === 'object' ? content : extractJsonObject(content);
+      } catch (parseError) {
+        throw invalidLexiconEditError();
+      }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw invalidLexiconEditError();
+      }
+      return parsed;
+    }).catch(function (error) {
+      // 模型偶发输出非 JSON 时自动重试一次，与自定义词生成一致。
+      if (!isRetry && error && error.code === 'invalid-json') {
+        return requestDeepseekLexiconEdit(request, true);
+      }
+      if (error && (error.code === 'invalid-json' || error.code === 'http' || error.code === 'no-key')) throw error;
+      const networkError = new Error(error && error.message ? error.message : deepseekFailure(0, null));
+      networkError.code = 'network';
+      throw networkError;
+    });
+  }
+
+  function lexiconSpellingFromItem(item) {
+    if (typeof item === 'string') return toText(item).replace(/\s+/g, ' ');
+    if (item && typeof item === 'object' && !Array.isArray(item)) {
+      return toText(item.w || item.word).replace(/\s+/g, ' ');
+    }
+    return '';
+  }
+
+  function lexiconGroupSpellingKeys(group, wordMap) {
+    const keys = new Set();
+    if (!group) return keys;
+    group.wordIds.forEach(function (wordId) {
+      const word = wordMap.get(wordId);
+      const key = word ? wordKey(word) : '';
+      if (key) keys.add(key);
+    });
+    return keys;
+  }
+
+  function resolveLexiconOpWords(rawOp) {
+    const wordMap = getWordData().map;
+    const words = [];
+    const missing = [];
+    const seenSpellings = new Set();
+    const seenMissing = new Set();
+
+    function addWord(word) {
+      if (!word) return;
+      const id = getWordStableId(word);
+      if (!id || !wordMap.has(id)) return;
+      const key = wordKey(word);
+      if (!key || seenSpellings.has(key)) return;
+      seenSpellings.add(key);
+      words.push(word);
+    }
+
+    (Array.isArray(rawOp.words) ? rawOp.words : []).forEach(function (item) {
+      const spelling = lexiconSpellingFromItem(item);
+      if (!spelling) return;
+      const key = wordKey(spelling);
+      if (!key || seenSpellings.has(key) || seenMissing.has(key)) return;
+      const found = findWordBySpelling(spelling);
+      if (found) {
+        addWord(found);
+      } else {
+        seenMissing.add(key);
+        missing.push(spelling.slice(0, 60));
+      }
+    });
+
+    const bookIds = new Set(lexiconTextList(rawOp.bookIds));
+    const unitIds = new Set(lexiconTextList(rawOp.unitIds));
+    if (bookIds.size || unitIds.size) {
+      getActiveWords().forEach(function (word) {
+        if (bookIds.has(word.book || '') || unitIds.has(word.unit || '')) addWord(word);
+      });
+    }
+
+    return { words: words, missing: missing };
+  }
+
+  function lexiconTextList(value) {
+    return (Array.isArray(value) ? value : []).map(toText).filter(Boolean);
+  }
+
+  function createLexiconWorkingGroup(groups, name) {
+    const usedIds = getReservedStateIds();
+    groups.forEach(function (group) {
+      usedIds.add(group.id);
+    });
+    const group = {
+      id: nextUserGroupId(usedIds),
+      name: name,
+      wordIds: []
+    };
+    groups.push(group);
+    return group;
+  }
+
+  function addLexiconWordsToGroup(group, words, wordMap) {
+    const existingKeys = lexiconGroupSpellingKeys(group, wordMap);
+    const added = [];
+    let duplicateCount = 0;
+    let truncatedCount = 0;
+    words.forEach(function (word) {
+      const key = wordKey(word);
+      if (!key) return;
+      if (existingKeys.has(key)) {
+        duplicateCount += 1;
+        return;
+      }
+      if (group.wordIds.length >= LEXICON_GROUP_WORD_MAX) {
+        truncatedCount += 1;
+        return;
+      }
+      const wordId = getWordStableId(word);
+      if (!wordId) return;
+      group.wordIds.push(wordId);
+      existingKeys.add(key);
+      added.push(word.w);
+    });
+    return { added: added, duplicateCount: duplicateCount, truncatedCount: truncatedCount };
+  }
+
+  function removeLexiconWordsFromGroup(group, words) {
+    const wordMap = getWordData().map;
+    const keys = new Set();
+    words.forEach(function (word) {
+      const key = wordKey(word);
+      if (key) keys.add(key);
+    });
+    if (!keys.size) return [];
+    const removed = [];
+    group.wordIds = group.wordIds.filter(function (wordId) {
+      const word = wordMap.get(wordId);
+      const key = word ? wordKey(word) : '';
+      if (key && keys.has(key)) {
+        removed.push(word.w);
+        return false;
+      }
+      return true;
+    });
+    return removed;
+  }
+
+  function findLexiconGroupIndex(groups, rawOp) {
+    const groupId = toText(rawOp.groupId || rawOp.group);
+    if (groupId) {
+      const byId = groups.findIndex(function (group) {
+        return group.id === groupId;
+      });
+      if (byId !== -1) return byId;
+    }
+    const name = toText(rawOp.name || rawOp.groupName);
+    if (!name) return -1;
+    return groups.findIndex(function (group) {
+      return group.name === name;
+    });
+  }
+
+  function buildLexiconEditPlan(payload, request) {
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+      throw invalidLexiconEditError();
+    }
+    if (!Array.isArray(payload.ops)) {
+      throw invalidLexiconOpError('模型没有返回 ops 列表，请重新生成预览。');
+    }
+
+    const workingGroups = state.userGroups.map(function (group) {
+      return { id: group.id, name: group.name, wordIds: group.wordIds.slice() };
+    });
+    const wordMap = getWordData().map;
+    const reservedCustomKeys = new Set(getReadingWordIndex().map.keys());
+    const fullCustomEntries = [];
+    const generateSpellings = [];
+    const opResults = [];
+    const warnings = [];
+    let hasChanges = false;
+    let truncatedNotice = false;
+
+    const rawOps = payload.ops.slice(0, LEXICON_EDIT_OPS_MAX);
+    if (payload.ops.length > LEXICON_EDIT_OPS_MAX) {
+      truncatedNotice = true;
+      warnings.push('改动过多，只处理前 ' + LEXICON_EDIT_OPS_MAX + ' 条。');
+    }
+
+    rawOps.forEach(function (rawOp) {
+      if (!rawOp || typeof rawOp !== 'object' || Array.isArray(rawOp)) {
+        throw invalidLexiconOpError();
+      }
+      const opName = toText(rawOp.op).replace(/[_\s-]+/g, '').toLowerCase();
+      if (!opName) throw invalidLexiconOpError();
+
+      if (opName === 'creategroup') {
+        const rawName = toText(rawOp.name || rawOp.groupName || rawOp.newName).replace(/\s+/g, ' ');
+        if (!rawName) {
+          throw invalidLexiconOpError('模型给出的新建分组缺少名称，请重新生成预览。');
+        }
+        const name = rawName.slice(0, USER_GROUP_NAME_MAX);
+        if (name.length < rawName.length) {
+          warnings.push('分组名称超过 ' + USER_GROUP_NAME_MAX + ' 字，已截断。');
+        }
+        let group = workingGroups.find(function (item) {
+          return item.name === name;
+        });
+        const created = !group;
+        if (!group) group = createLexiconWorkingGroup(workingGroups, name);
+
+        const resolved = resolveLexiconOpWords(rawOp);
+        const added = addLexiconWordsToGroup(group, resolved.words, wordMap);
+        if (created || added.added.length) hasChanges = true;
+        if (added.truncatedCount) {
+          truncatedNotice = true;
+          warnings.push('分组「' + name + '」已达 ' + LEXICON_GROUP_WORD_MAX + ' 词上限，省略 ' + added.truncatedCount + ' 个。');
+        }
+        const notes = [];
+        if (!created) notes.push('已有同名分组，直接把词加入。');
+        if (added.duplicateCount) notes.push('已在组内的词跳过 ' + added.duplicateCount + ' 个。');
+        if (!resolved.words.length) notes.push('没有找到可加入的词。');
+        if (created && !resolved.words.length) notes.push('会先创建一个空分组。');
+
+        opResults.push({
+          op: 'createGroup',
+          groupId: group.id,
+          groupName: group.name,
+          created: created,
+          groupWordCount: group.wordIds.length,
+          words: added.added,
+          missing: resolved.missing,
+          addedCount: added.added.length,
+          duplicateCount: added.duplicateCount,
+          truncatedCount: added.truncatedCount,
+          note: notes.join(' ')
+        });
+        return;
+      }
+
+      if (opName === 'addwordstogroup') {
+        let groupIndex = findLexiconGroupIndex(workingGroups, rawOp);
+        let group = groupIndex === -1 ? null : workingGroups[groupIndex];
+        let created = false;
+        if (!group) {
+          const rawName = toText(rawOp.name || rawOp.groupName || rawOp.newName).replace(/\s+/g, ' ');
+          if (!rawName) {
+            throw invalidLexiconOpError('模型没有指出要加入哪个分组，请重新生成预览。');
+          }
+          const name = rawName.slice(0, USER_GROUP_NAME_MAX);
+          if (name.length < rawName.length) {
+            warnings.push('分组名称超过 ' + USER_GROUP_NAME_MAX + ' 字，已截断。');
+          }
+          group = createLexiconWorkingGroup(workingGroups, name);
+          created = true;
+        }
+
+        const resolved = resolveLexiconOpWords(rawOp);
+        const added = addLexiconWordsToGroup(group, resolved.words, wordMap);
+        if (created || added.added.length) hasChanges = true;
+        if (added.truncatedCount) {
+          truncatedNotice = true;
+          warnings.push('分组「' + group.name + '」已达 ' + LEXICON_GROUP_WORD_MAX + ' 词上限，省略 ' + added.truncatedCount + ' 个。');
+        }
+        const notes = [];
+        if (created) notes.push('没有找到目标分组，已新建「' + group.name + '」。');
+        if (added.duplicateCount) notes.push('已在组内的词跳过 ' + added.duplicateCount + ' 个。');
+        if (!resolved.words.length) notes.push('没有找到可加入的词。');
+
+        opResults.push({
+          op: 'addWordsToGroup',
+          groupId: group.id,
+          groupName: group.name,
+          created: created,
+          groupWordCount: group.wordIds.length,
+          words: added.added,
+          missing: resolved.missing,
+          addedCount: added.added.length,
+          duplicateCount: added.duplicateCount,
+          truncatedCount: added.truncatedCount,
+          note: notes.join(' ')
+        });
+        return;
+      }
+
+      if (opName === 'removewordsfromgroup') {
+        const groupIndex = findLexiconGroupIndex(workingGroups, rawOp);
+        if (groupIndex === -1) {
+          const target = toText(rawOp.groupName || rawOp.name || rawOp.groupId) || '未命名分组';
+          warnings.push('要移出词的分组「' + target + '」不存在，已跳过。');
+          opResults.push({
+            op: 'removeWordsFromGroup',
+            groupName: target,
+            words: [],
+            removedCount: 0,
+            note: '分组不存在，未做改动。'
+          });
+          return;
+        }
+        const group = workingGroups[groupIndex];
+        const resolved = resolveLexiconOpWords(rawOp);
+        const removed = removeLexiconWordsFromGroup(group, resolved.words);
+        if (removed.length) hasChanges = true;
+        const notes = [];
+        if (!resolved.words.length) notes.push('没有找到要移出的词。');
+        if (removed.length < resolved.words.length) notes.push('部分词本来就不在组内。');
+        opResults.push({
+          op: 'removeWordsFromGroup',
+          groupId: group.id,
+          groupName: group.name,
+          groupWordCount: group.wordIds.length,
+          words: removed,
+          missing: resolved.missing,
+          removedCount: removed.length,
+          note: notes.join(' ')
+        });
+        return;
+      }
+
+      if (opName === 'renamegroup') {
+        const groupIndex = findLexiconGroupIndex(workingGroups, rawOp);
+        if (groupIndex === -1) {
+          const target = toText(rawOp.groupName || rawOp.name || rawOp.groupId) || '未命名分组';
+          warnings.push('要改名的分组「' + target + '」不存在，已跳过。');
+          opResults.push({ op: 'renameGroup', groupName: target, newName: '', note: '分组不存在，未做改动。' });
+          return;
+        }
+        const group = workingGroups[groupIndex];
+        const rawNewName = toText(rawOp.newName || rawOp.renameTo || rawOp.groupNewName || rawOp.to).replace(/\s+/g, ' ');
+        if (!rawNewName) {
+          throw invalidLexiconOpError('模型给出的改名操作缺少新名称，请重新生成预览。');
+        }
+        const newName = rawNewName.slice(0, USER_GROUP_NAME_MAX);
+        if (newName.length < rawNewName.length) {
+          warnings.push('分组名称超过 ' + USER_GROUP_NAME_MAX + ' 字，已截断。');
+        }
+        const duplicate = workingGroups.some(function (item) {
+          return item !== group && item.name === newName;
+        });
+        if (duplicate) {
+          warnings.push('已有名为「' + newName + '」的分组，改名已跳过。');
+          opResults.push({
+            op: 'renameGroup',
+            groupId: group.id,
+            groupName: group.name,
+            newName: newName,
+            note: '新名称与现有分组重复，未做改动。'
+          });
+          return;
+        }
+        if (group.name === newName) {
+          opResults.push({
+            op: 'renameGroup',
+            groupId: group.id,
+            groupName: group.name,
+            newName: newName,
+            note: '名称没有变化。'
+          });
+          return;
+        }
+        const oldName = group.name;
+        group.name = newName;
+        hasChanges = true;
+        opResults.push({
+          op: 'renameGroup',
+          groupId: group.id,
+          groupName: oldName,
+          newName: newName,
+          groupWordCount: group.wordIds.length,
+          note: ''
+        });
+        return;
+      }
+
+      if (opName === 'deletegroup') {
+        const groupIndex = findLexiconGroupIndex(workingGroups, rawOp);
+        if (groupIndex === -1) {
+          const target = toText(rawOp.groupName || rawOp.name || rawOp.groupId) || '未命名分组';
+          warnings.push('要删除的分组「' + target + '」不存在，已跳过。');
+          opResults.push({ op: 'deleteGroup', groupName: target, removedCount: 0, note: '分组不存在，未做改动。' });
+          return;
+        }
+        const group = workingGroups[groupIndex];
+        workingGroups.splice(groupIndex, 1);
+        hasChanges = true;
+        opResults.push({
+          op: 'deleteGroup',
+          groupId: group.id,
+          groupName: group.name,
+          removedCount: group.wordIds.length,
+          note: '只删除分组，不删除词条和学习进度。'
+        });
+        return;
+      }
+
+      if (opName === 'addcustomwords') {
+        const list = Array.isArray(rawOp.words)
+          ? rawOp.words
+          : (Array.isArray(rawOp.customWords) ? rawOp.customWords : []);
+        if (!list.length) {
+          warnings.push('添加自定义词的操作没有给出词。');
+          opResults.push({ op: 'addCustomWords', note: '没有给出要添加的词。' });
+          return;
+        }
+
+        const customPreviews = [];
+        const generateStart = generateSpellings.length;
+        const existingWords = [];
+        const invalidWords = [];
+        let overflowCount = 0;
+
+        list.forEach(function (item) {
+          if (fullCustomEntries.length + generateSpellings.length >= LEXICON_CUSTOM_WORD_MAX) {
+            overflowCount += 1;
+            return;
+          }
+          const spelling = lexiconSpellingFromItem(item);
+          const looksFull = item && typeof item === 'object' && !Array.isArray(item) &&
+            (item.cn || item.freq || item.ph || item.col || item.ex || item.wf);
+          if (looksFull) {
+            let entry = null;
+            try {
+              entry = normalizeGeneratedCustomWord(item);
+            } catch (error) {
+              invalidWords.push(spelling || '未命名词条');
+              return;
+            }
+            const key = wordKey(entry);
+            if (!key) {
+              invalidWords.push(spelling || '未命名词条');
+              return;
+            }
+            if (reservedCustomKeys.has(key)) {
+              existingWords.push(entry.w);
+              return;
+            }
+            reservedCustomKeys.add(key);
+            fullCustomEntries.push(entry);
+            customPreviews.push({ w: entry.w, cn: entry.cn });
+            return;
+          }
+
+          if (!spelling) {
+            invalidWords.push('未命名词条');
+            return;
+          }
+          if (!/^[A-Za-z][A-Za-z' -]*$/.test(spelling)) {
+            invalidWords.push(spelling);
+            return;
+          }
+          const key = wordKey(spelling);
+          if (!key) return;
+          if (reservedCustomKeys.has(key)) {
+            existingWords.push(spelling);
+            return;
+          }
+          reservedCustomKeys.add(key);
+          generateSpellings.push(spelling);
+          customPreviews.push({ w: spelling, cn: '' });
+        });
+
+        if (customPreviews.length) hasChanges = true;
+        if (overflowCount) {
+          truncatedNotice = true;
+          warnings.push('单次最多添加 ' + LEXICON_CUSTOM_WORD_MAX + ' 个自定义词，省略 ' + overflowCount + ' 个。');
+        }
+        if (invalidWords.length) {
+          warnings.push(invalidWords.length + ' 个自定义词格式不正确，已忽略。');
+        }
+        const notes = [];
+        if (existingWords.length) notes.push('已在词库中的词跳过 ' + existingWords.length + ' 个。');
+        if (!customPreviews.length && !existingWords.length) notes.push('没有可添加的自定义词。');
+
+        opResults.push({
+          op: 'addCustomWords',
+          words: customPreviews.map(function (item) { return item.w; }),
+          customWords: customPreviews,
+          generateWords: generateSpellings.slice(generateStart),
+          invalidCustomWords: invalidWords,
+          addedCount: customPreviews.length,
+          truncatedCount: overflowCount,
+          note: notes.join(' ')
+        });
+        return;
+      }
+
+      throw invalidLexiconOpError('模型返回了不支持的改动类型「' + toText(rawOp.op) + '」，请重新生成预览。');
+    });
+
+    let noChangeReason = '';
+    if (!rawOps.length) {
+      noChangeReason = '模型没有给出任何改动。可以换一种说法再试。';
+    } else if (!hasChanges) {
+      const usefulWarnings = warnings.slice(0, 2);
+      noChangeReason = usefulWarnings.length
+        ? '没有可应用的改动：' + usefulWarnings.join('；')
+        : '这些操作没有改变任何分组或自定义词。可以换一种说法再试。';
+    }
+
+    const summaryText = redactSecretText(toText(payload.summary).replace(/\s+/g, ' ')).slice(0, 160) ||
+      '按你的要求调整分组和自定义词';
+
+    return {
+      request: request,
+      summary: summaryText,
+      ops: opResults,
+      workingGroups: workingGroups,
+      fullCustomEntries: fullCustomEntries,
+      generateSpellings: generateSpellings,
+      warnings: warnings.slice(0, 20),
+      hasChanges: hasChanges,
+      noChangeReason: noChangeReason,
+      truncatedNotice: truncatedNotice,
+      baseSignature: lexiconStateSignature()
+    };
+  }
+
+  function lexiconWordListHtml(words) {
+    const list = (Array.isArray(words) ? words : []).map(toText).filter(Boolean);
+    if (!list.length) return '';
+    const first = list.slice(0, 12);
+    let html = '<p class="lexicon-word-line">' + first.map(escapeHtml).join('、') +
+      (list.length > first.length ? ' …' : '') + '</p>';
+    if (list.length > first.length) {
+      html += '<details class="lexicon-word-more">' +
+        '<summary>展开全部 ' + list.length + ' 个词</summary>' +
+        '<p class="lexicon-word-all">' + list.map(escapeHtml).join('、') + '</p>' +
+      '</details>';
+    }
+    return html;
+  }
+
+  function lexiconCustomWordsHtml(items) {
+    const list = (Array.isArray(items) ? items : []).filter(function (item) {
+      return item && toText(item.w);
+    });
+    if (!list.length) return '';
+    return '<div class="lexicon-custom-list">' + list.map(function (item) {
+      return '<span class="lexicon-custom-chip"><b>' + escapeHtml(item.w) + '</b>' +
+        (item.cn ? ' ' + escapeHtml(item.cn) : '') + '</span>';
+    }).join('') + '</div>';
+  }
+
+  function lexiconOpHtml(op) {
+    const opName = op.op;
+    let badge = '改动';
+    let title = '改动';
+    let desc = '';
+    let wordsLabel = '将加入的词';
+
+    if (opName === 'createGroup') {
+      badge = op.created ? '新建分组' : '已有分组';
+      title = '「' + (op.groupName || '未命名') + '」';
+      desc = op.created
+        ? '新建分组，应用后共 ' + op.groupWordCount + ' 词。'
+        : '已有同名分组，直接把词加入，应用后共 ' + op.groupWordCount + ' 词。';
+    } else if (opName === 'addWordsToGroup') {
+      badge = op.created ? '新建分组' : '加入分组';
+      title = '「' + (op.groupName || '未命名') + '」';
+      desc = (op.created ? '没有找到目标分组，将新建并加入。' : '') +
+        '应用后共 ' + op.groupWordCount + ' 词。';
+    } else if (opName === 'removeWordsFromGroup') {
+      badge = '移出词';
+      title = '「' + (op.groupName || '未命名') + '」';
+      desc = '将移出 ' + op.removedCount + ' 个词，应用后剩 ' + op.groupWordCount + ' 词。';
+      wordsLabel = '将移出的词';
+    } else if (opName === 'renameGroup') {
+      badge = '改名';
+      title = '「' + (op.groupName || '未命名') + '」→「' + (op.newName || '未命名') + '」';
+      desc = '只改分组名称，成员和学习进度不变。';
+    } else if (opName === 'deleteGroup') {
+      badge = '删除分组';
+      title = '「' + (op.groupName || '未命名') + '」';
+      desc = '删除分组；组内 ' + op.removedCount + ' 个词和学习进度都保留。';
+    } else if (opName === 'addCustomWords') {
+      badge = '自定义词';
+      title = '添加 ' + (op.addedCount || 0) + ' 个自定义词';
+      desc = '完整词条会直接加入；只有拼写的词在确认后逐个用 DeepSeek 生成。';
+    }
+
+    let body = '';
+    if (opName === 'addCustomWords') {
+      const fullCustom = (op.customWords || []).filter(function (item) {
+        return item && item.cn;
+      });
+      if (fullCustom.length) {
+        body += '<p class="lexicon-op-label">完整词条（' + fullCustom.length + ' 个，直接加入）</p>' +
+          lexiconCustomWordsHtml(fullCustom);
+      }
+      if (op.generateWords && op.generateWords.length) {
+        body += '<p class="lexicon-op-label">确认后逐个生成词条（' + op.generateWords.length + ' 个）</p>' +
+          lexiconWordListHtml(op.generateWords);
+      }
+    } else if (opName !== 'renameGroup' && opName !== 'deleteGroup') {
+      body = (op.words && op.words.length)
+        ? '<p class="lexicon-op-label">' + wordsLabel + '（' + op.words.length + ' 个）</p>' + lexiconWordListHtml(op.words)
+        : '';
+    }
+
+    const missing = (op.missing && op.missing.length)
+      ? '<p class="lexicon-op-label is-missing">词库没有的词（' + op.missing.length + ' 个，不会加入）</p>' +
+        lexiconWordListHtml(op.missing)
+      : '';
+    const invalid = (op.invalidCustomWords && op.invalidCustomWords.length)
+      ? '<p class="lexicon-op-label is-missing">格式不正确的自定义词（' + op.invalidCustomWords.length + ' 个，已忽略）</p>' +
+        lexiconWordListHtml(op.invalidCustomWords)
+      : '';
+    const note = op.note ? '<p class="lexicon-op-note">' + escapeHtml(op.note) + '</p>' : '';
+
+    return '<li class="lexicon-op-item">' +
+      '<div class="lexicon-op-head">' +
+        '<span class="lexicon-op-badge">' + escapeHtml(badge) + '</span>' +
+        '<span class="lexicon-op-title">' + escapeHtml(title) + '</span>' +
+      '</div>' +
+      (desc ? '<p class="lexicon-op-desc">' + escapeHtml(desc) + '</p>' : '') +
+      body + missing + invalid + note +
+    '</li>';
+  }
+
+  function lexiconPreviewHtml() {
+    const preview = lexiconEditPreview;
+    if (!preview) return '';
+    const opsHtml = preview.ops.map(lexiconOpHtml).join('');
+    const warnings = preview.warnings && preview.warnings.length
+      ? '<details class="lexicon-warnings"><summary>预览提示（' + preview.warnings.length + '）</summary>' +
+          '<ul>' + preview.warnings.map(function (warning) {
+            return '<li>' + escapeHtml(warning) + '</li>';
+          }).join('') + '</ul>' +
+        '</details>'
+      : '';
+    const noChange = !preview.hasChanges
+      ? '<p class="lexicon-notice is-warn">' + escapeHtml(preview.noChangeReason || '没有可应用的改动。') + '</p>'
+      : '';
+
+    return '<section class="lexicon-preview-card" aria-labelledby="lexicon-preview-title">' +
+      '<div class="lexicon-section-head">' +
+        '<h2 class="lexicon-section-title" id="lexicon-preview-title">改动预览</h2>' +
+        '<span class="lexicon-section-count">' + (preview.hasChanges ? '待确认' : '无改动') + '</span>' +
+      '</div>' +
+      '<p class="lexicon-preview-summary">' + escapeHtml(preview.summary || '按你的要求调整') + '</p>' +
+      (opsHtml ? '<ul class="lexicon-op-list">' + opsHtml + '</ul>' : '') +
+      warnings +
+      noChange +
+      (preview.hasChanges
+        ? '<div class="lexicon-preview-actions">' +
+            '<button class="btn btn-primary" type="button" data-action="confirm-lexicon-edit"' +
+              (lexiconEditApplyBusy ? ' disabled' : '') + '>' + icon('check', 17) + '确认应用</button>' +
+            '<button class="btn btn-ghost" type="button" data-action="cancel-lexicon-edit">放弃预览</button>' +
+          '</div>' +
+          '<p class="lexicon-preview-note">确认后会先把当前分组和自定义词保存成「未改」回档包，再应用改动；学习进度不受影响。</p>'
+        : '<div class="lexicon-preview-actions">' +
+            '<button class="btn btn-ghost" type="button" data-action="cancel-lexicon-edit">放弃预览</button>' +
+          '</div>') +
+    '</section>';
+  }
+
+  function lexiconApplyStatusHtml() {
+    if (!lexiconEditApplyBusy || !lexiconEditApply) return '';
+    const total = lexiconEditApply.total || 0;
+    const done = lexiconEditApply.done || 0;
+    const current = lexiconEditApply.current;
+    const text = total
+      ? '正在逐个生成自定义词：' + done + ' / ' + total + (current ? ' · ' + current : '')
+      : '正在保存改动…';
+    return '<section class="lexicon-apply-status" role="status" aria-live="polite">' +
+      '<p class="lexicon-apply-title">正在应用改动</p>' +
+      '<p class="lexicon-apply-copy">' + escapeHtml(text) + '</p>' +
+      '<p class="lexicon-apply-hint">请不要关闭页面；生成失败的词会列在回档记录里。</p>' +
+    '</section>';
+  }
+
+  function lexiconSnapshotMeta(snapshot) {
+    if (!snapshot) return '暂无快照';
+    return (snapshot.userGroups ? snapshot.userGroups.length : 0) + ' 个分组 · ' +
+      (snapshot.customWords ? snapshot.customWords.length : 0) + ' 个自定义词';
+  }
+
+  function lexiconPackStatusText(pack) {
+    if (pack.status === 'rolled-back') return '已回档';
+    if (pack.status === 'applying') return '应用中';
+    return '已应用';
+  }
+
+  function lexiconPackCardHtml(pack) {
+    const uploadBusy = lexiconEditUploadingId === pack.id;
+    const busy = lexiconEditApplyBusy || pack.status === 'applying';
+    const requestText = pack.request
+      ? (pack.request.length > 80 ? pack.request.slice(0, 80) + '…' : pack.request)
+      : '（没有记录原话）';
+    const failureHtml = pack.generationFailures && pack.generationFailures.length
+      ? '<details class="lexicon-failures"><summary>' + pack.generationFailures.length + ' 个自定义词生成失败</summary>' +
+          '<ul>' + pack.generationFailures.map(function (item) {
+            return '<li><b>' + escapeHtml(item.word) + '</b>：' + escapeHtml(item.message) + '</li>';
+          }).join('') + '</ul>' +
+        '</details>'
+      : '';
+    const uploadText = pack.uploadedAt
+      ? '已上传 · ' + escapeHtml(lexiconPackTimeText(pack.uploadedAt)) +
+        (pack.uploadedPath ? ' · ' + escapeHtml(pack.uploadedPath) : '')
+      : '尚未上传到仓库';
+
+    const rollbackPanel = lexiconEditRollbackTarget === pack.id
+      ? '<div class="lexicon-rollback-confirm">' +
+          '<p class="lexicon-rollback-title">回档到这次修改前的数据？</p>' +
+          '<label class="lexicon-check">' +
+            '<input id="lexicon-rollback-progress" type="checkbox"' + (lexiconEditRollbackProgress ? ' checked' : '') + '>' +
+            '<span>同时恢复当时的学习进度</span>' +
+          '</label>' +
+          '<p class="lexicon-rollback-hint">不勾选时只恢复分组和自定义词，当前学习进度、统计和设置保持不变。</p>' +
+          '<div class="lexicon-pack-actions">' +
+            '<button class="lexicon-mini-btn is-primary" type="button" data-action="lexicon-rollback-confirm"' +
+              (busy ? ' disabled' : '') + '>确认回档</button>' +
+            '<button class="lexicon-mini-btn" type="button" data-action="lexicon-rollback-cancel">取消</button>' +
+          '</div>' +
+        '</div>'
+      : '';
+
+    return '<article class="lexicon-pack-card">' +
+      '<div class="lexicon-pack-head">' +
+        '<span class="lexicon-pack-time">' + escapeHtml(lexiconPackTimeText(pack.createdAt)) + '</span>' +
+        '<span class="lexicon-pack-status is-' + escapeHtml(pack.status) + '">' + escapeHtml(lexiconPackStatusText(pack)) + '</span>' +
+      '</div>' +
+      '<p class="lexicon-pack-request">原话：' + escapeHtml(requestText) + '</p>' +
+      '<p class="lexicon-pack-summary">' + escapeHtml(pack.summary || '未填写摘要') + '</p>' +
+      '<div class="lexicon-pack-versions">' +
+        '<div class="lexicon-pack-version is-before">' +
+          '<div class="lexicon-pack-version-head"><span class="lexicon-pack-tag">未改</span><span>应用前的分组和自定义词</span></div>' +
+          '<p class="lexicon-pack-meta">' + escapeHtml(lexiconSnapshotMeta(pack.before)) + '</p>' +
+          '<div class="lexicon-pack-actions">' +
+            '<button class="lexicon-mini-btn" type="button" data-action="lexicon-pack-download" data-pack-id="' +
+              escapeAttr(pack.id) + '" data-part="before">下载未改 JSON</button>' +
+            '<button class="lexicon-mini-btn is-primary" type="button" data-action="lexicon-pack-rollback" data-pack-id="' +
+              escapeAttr(pack.id) + '"' + (busy ? ' disabled' : '') + '>回档到未改</button>' +
+          '</div>' +
+        '</div>' +
+        '<div class="lexicon-pack-version is-after">' +
+          '<div class="lexicon-pack-version-head"><span class="lexicon-pack-tag">已改</span><span>应用后的分组和自定义词</span></div>' +
+          '<p class="lexicon-pack-meta">' + escapeHtml(lexiconSnapshotMeta(pack.after)) + '</p>' +
+          '<div class="lexicon-pack-actions">' +
+            '<button class="lexicon-mini-btn" type="button" data-action="lexicon-pack-download" data-pack-id="' +
+              escapeAttr(pack.id) + '" data-part="after"' + (pack.after ? '' : ' disabled') + '>下载已改 JSON</button>' +
+          '</div>' +
+        '</div>' +
+      '</div>' +
+      failureHtml +
+      rollbackPanel +
+      '<div class="lexicon-pack-upload-row">' +
+        '<span class="lexicon-pack-upload-state">' + uploadText + '</span>' +
+        '<button class="lexicon-mini-btn" type="button" data-action="lexicon-pack-upload" data-pack-id="' +
+          escapeAttr(pack.id) + '"' + (busy || uploadBusy || !pack.after ? ' disabled' : '') + '>' +
+          (uploadBusy ? '上传中…' : '上传到仓库') + '</button>' +
+      '</div>' +
+    '</article>';
+  }
+
+  function lexiconPacksHtml() {
+    const packs = getLexiconEditPacks();
+    const body = packs.length
+      ? packs.map(lexiconPackCardHtml).join('')
+      : '<p class="lexicon-packs-empty">还没有改动记录。确认应用后，这里会同时保存「未改」和「已改」两份快照。</p>';
+    return '<section class="lexicon-packs" aria-labelledby="lexicon-packs-title">' +
+      '<div class="lexicon-section-head">' +
+        '<h2 class="lexicon-section-title" id="lexicon-packs-title">回档包</h2>' +
+        '<span class="lexicon-section-count">' + packs.length + ' / ' + LEXICON_EDIT_PACK_LIMIT + '</span>' +
+      '</div>' +
+      '<p class="lexicon-packs-desc">每次应用前自动保存「未改」包。回档默认只恢复分组和自定义词，保留当前学习进度；可手动上传到 ' +
+        escapeHtml(LEXICON_EDIT_DIR) + '，供日后升级词库。</p>' +
+      body +
+    '</section>';
+  }
+
+  function renderLexiconEdit() {
+    const view = views['lexicon-edit'];
+    if (!view) return;
+    const hasKey = Boolean(readDeepseekKey());
+    const online = !(typeof navigator !== 'undefined' && navigator.onLine === false);
+    const inputDisabled = lexiconEditBusy || lexiconEditApplyBusy;
+    const statusNotes = [];
+    if (!hasKey) statusNotes.push('还没有保存 DeepSeek API Key，请先到设置页保存，再回来生成。');
+    if (!online) statusNotes.push('当前处于离线状态，生成预览和上传都需要联网。');
+    const errorHtml = lexiconEditError
+      ? '<p class="lexicon-notice is-error" role="alert">' + escapeHtml(lexiconEditError) + '</p>'
+      : '';
+    const notesHtml = statusNotes.length
+      ? '<p class="lexicon-notice is-warn">' + statusNotes.map(escapeHtml).join(' ') + '</p>'
+      : '';
+
+    view.innerHTML = '<div class="page lexicon-edit-page">' +
+      '<button class="lexicon-back" type="button" data-nav="browse">' + icon('arrow-left', 16) + '返回词表</button>' +
+      '<header class="page-head">' +
+        '<div>' +
+          '<p class="page-kicker">词表 · DeepSeek 助手</p>' +
+          '<h1 class="page-title">DeepSeek 改词</h1>' +
+          '<p class="page-sub">用自然语言提出改分组或词库的要求，先看预览再确认；应用前会自动留下未改的回档包。</p>' +
+        '</div>' +
+      '</header>' +
+      '<section class="settings-card lexicon-edit-card" aria-labelledby="lexicon-edit-title">' +
+        '<div class="settings-card-head">' +
+          '<h2 class="settings-card-title" id="lexicon-edit-title">描述改动</h2>' +
+          '<p class="settings-card-desc">只调整自建分组和自定义词，不改内置词库，也不改学习进度。</p>' +
+        '</div>' +
+        '<div class="settings-body">' +
+          '<label class="sr-only" for="lexicon-edit-input">用自然语言描述要改的词库或分组</label>' +
+          '<textarea class="lexicon-edit-textarea" id="lexicon-edit-input" spellcheck="false" placeholder="把 2026 年高考真题生词打成一个分组叫「2026真题」" aria-label="用自然语言描述要改的词库或分组"' +
+            (inputDisabled ? ' disabled' : '') + '>' + escapeHtml(lexiconEditInput) + '</textarea>' +
+          '<p class="lexicon-edit-example">例如：把必修第一册 Unit 1 的词加入「高频」分组；把 abandon、serendipity 加进「难词」；把「2026真题」改名为「真题生词」。</p>' +
+          notesHtml + errorHtml +
+          '<div class="lexicon-edit-actions">' +
+            '<button class="btn btn-primary btn-block" type="button" data-action="generate-lexicon-edit"' +
+              (lexiconEditBusy || lexiconEditApplyBusy ? ' disabled' : '') + '>' +
+              icon('sparkle', 17) + (lexiconEditBusy ? '正在生成预览…' : '生成改动预览') +
+            '</button>' +
+          '</div>' +
+        '</div>' +
+      '</section>' +
+      lexiconApplyStatusHtml() +
+      lexiconPreviewHtml() +
+      lexiconPacksHtml() +
+    '</div>';
+  }
+
+  function generateLexiconEditPreview() {
+    if (lexiconEditBusy || lexiconEditApplyBusy) return;
+    const input = document.getElementById('lexicon-edit-input');
+    const rawInput = input ? input.value : lexiconEditInput;
+    lexiconEditInput = String(rawInput || '');
+    const request = normalizeLexiconRequest(rawInput);
+    if (!request) {
+      showToast('请先写下要改什么。', 'error');
+      if (input) input.focus();
+      return;
+    }
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      showToast('需要联网才能用 DeepSeek 生成改动。', 'error');
+      return;
+    }
+    if (!readDeepseekKey()) {
+      lexiconEditError = '还没有保存 DeepSeek API Key。请先到设置页保存，再回来生成。';
+      renderLexiconEdit();
+      showToast('请先在设置里保存 DeepSeek API Key。', 'error');
+      return;
+    }
+
+    lexiconEditBusy = true;
+    lexiconEditError = '';
+    lexiconEditPreview = null;
+    lexiconEditRollbackTarget = '';
+    renderLexiconEdit();
+
+    requestDeepseekLexiconEdit(request, false).then(function (payload) {
+      const plan = buildLexiconEditPlan(payload, request);
+      lexiconEditBusy = false;
+      lexiconEditPreview = plan;
+      lexiconEditError = '';
+      renderLexiconEdit();
+      if (plan.hasChanges) showToast('已生成改动预览，请确认后应用。');
+      else showToast(plan.noChangeReason || '没有可应用的改动。', 'error');
+    }).catch(function (error) {
+      lexiconEditBusy = false;
+      lexiconEditPreview = null;
+      lexiconEditError = redactSecretText(error && error.message ? error.message : '生成失败，请稍后再试。');
+      renderLexiconEdit();
+      showToast(lexiconEditError, 'error');
+    });
+  }
+
+  function pruneSelectedUserGroupIds() {
+    if (!Array.isArray(state.selectedUnits)) return;
+    const groupIds = new Set(state.userGroups.map(function (group) {
+      return group.id;
+    }));
+    state.selectedUnits = state.selectedUnits.filter(function (id) {
+      return toText(id).indexOf(USER_GROUP_ID_PREFIX) !== 0 || groupIds.has(toText(id));
+    });
+  }
+
+  function createLexiconPackId() {
+    const used = new Set(getLexiconEditPacks().map(function (pack) {
+      return pack.id;
+    }));
+    let id = '';
+    do {
+      id = 'le-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 7);
+    } while (used.has(id));
+    return id;
+  }
+
+  function confirmLexiconEditApply() {
+    const preview = lexiconEditPreview;
+    if (!preview || lexiconEditBusy || lexiconEditApplyBusy || !preview.hasChanges) return;
+    if (preview.baseSignature !== lexiconStateSignature()) {
+      lexiconEditError = '词库或分组已经变化，请重新生成预览后再确认。';
+      lexiconEditPreview = null;
+      renderLexiconEdit();
+      showToast(lexiconEditError, 'error');
+      return;
+    }
+
+    const now = Date.now();
+    const pack = {
+      id: createLexiconPackId(),
+      createdAt: now,
+      request: preview.request,
+      summary: preview.summary,
+      status: 'applying',
+      rolledBackAt: 0,
+      uploadedAt: 0,
+      uploadedPath: '',
+      before: captureLexiconSnapshot(),
+      after: null,
+      progressBefore: captureLexiconProgressSnapshot(),
+      ops: cloneJson(preview.ops) || [],
+      addedCustomWords: [],
+      updatedCustomWords: [],
+      generationFailures: []
+    };
+
+    try {
+      addLexiconEditPack(pack);
+    } catch (error) {
+      lexiconEditError = error && error.message ? error.message : '无法保存回档包。';
+      renderLexiconEdit();
+      showToast(lexiconEditError, 'error');
+      return;
+    }
+
+    // 先落盘未改包，再修改内存状态。
+    state.userGroups = sanitizeUserGroups(preview.workingGroups);
+    if (preview.fullCustomEntries.length) {
+      state.customWords = sanitizeCustomWords(state.customWords.concat(preview.fullCustomEntries));
+    }
+    pruneSelectedUserGroupIds();
+    invalidateWordCache();
+    saveState();
+
+    pack.after = captureLexiconSnapshot();
+    pack.status = 'applied';
+    pack.addedCustomWords = preview.fullCustomEntries.map(function (word) {
+      return cloneJson(word);
+    }).filter(Boolean);
+    try {
+      saveLexiconEditPack(pack);
+    } catch (error) {
+      if (!lexiconEditPackWriteWarned) {
+        lexiconEditPackWriteWarned = true;
+        showToast('改动已应用，但回档包更新失败：' + (error.message || '存储空间不足'), 'error');
+      }
+    }
+
+    const generateSpellings = preview.generateSpellings.slice();
+    lexiconEditPreview = null;
+    lexiconEditRollbackTarget = '';
+    lexiconEditApplyBusy = true;
+    lexiconEditApply = {
+      packId: pack.id,
+      total: generateSpellings.length,
+      done: 0,
+      current: ''
+    };
+    renderLexiconEdit();
+
+    if (!generateSpellings.length) {
+      finishLexiconEditApply(pack.id);
+      return;
+    }
+    window.setTimeout(function () {
+      runLexiconCustomGeneration(pack, generateSpellings, 0);
+    }, 0);
+  }
+
+  function runLexiconCustomGeneration(pack, spellings, index) {
+    if (index >= spellings.length) {
+      finishLexiconEditApply(pack.id);
+      return;
+    }
+    const spelling = spellings[index];
+    lexiconEditApply.current = redactSecretText(spelling);
+    if (currentRoute === 'lexicon-edit') renderLexiconEdit();
+
+    if (customWordExists(spelling)) {
+      lexiconEditApply.done = index + 1;
+      window.setTimeout(function () {
+        runLexiconCustomGeneration(pack, spellings, index + 1);
+      }, 80);
+      return;
+    }
+
+    requestDeepseekCustomWord(spelling).then(function (generated) {
+      const added = addEnrichedCustomWords([generated]);
+      if (added) {
+        pack.addedCustomWords.push(cloneJson(generated));
+        pack.after = captureLexiconSnapshot();
+      }
+    }).catch(function (error) {
+      pack.generationFailures.push({
+        word: redactSecretText(spelling),
+        message: redactSecretText(error && error.message ? String(error.message) : '生成失败').slice(0, 160)
+      });
+    }).then(function () {
+      lexiconEditApply.done = index + 1;
+      try {
+        saveLexiconEditPack(pack);
+      } catch (error) {
+        if (!lexiconEditPackWriteWarned) {
+          lexiconEditPackWriteWarned = true;
+          showToast('回档包更新失败：' + (error.message || '存储空间不足'), 'error');
+        }
+      }
+      if (currentRoute === 'lexicon-edit') renderLexiconEdit();
+      window.setTimeout(function () {
+        runLexiconCustomGeneration(pack, spellings, index + 1);
+      }, 80);
+    });
+  }
+
+  function finishLexiconEditApply(packId) {
+    lexiconEditApplyBusy = false;
+    lexiconEditApply = null;
+    lexiconEditRollbackTarget = '';
+    const pack = getLexiconEditPack(packId);
+    if (pack) {
+      pack.after = captureLexiconSnapshot();
+      pack.status = 'applied';
+      try {
+        saveLexiconEditPack(pack);
+      } catch (error) {
+        if (!lexiconEditPackWriteWarned) {
+          lexiconEditPackWriteWarned = true;
+          showToast('回档包保存失败：' + (error.message || '存储空间不足'), 'error');
+        }
+      }
+    }
+    if (currentRoute === 'lexicon-edit') renderLexiconEdit();
+    const failures = pack && pack.generationFailures ? pack.generationFailures.length : 0;
+    if (failures) {
+      showToast('改动已应用；' + failures + ' 个自定义词生成失败，详见回档包。', 'error');
+    } else {
+      showToast('改动已应用，回档包已保存。');
+    }
+  }
+
+  function startLexiconRollback(packId) {
+    if (lexiconEditApplyBusy) {
+      showToast('正在应用改动，请稍后再回档。', 'error');
+      return;
+    }
+    const pack = getLexiconEditPack(packId);
+    if (!pack) return;
+    lexiconEditRollbackTarget = pack.id;
+    lexiconEditRollbackProgress = false;
+    renderLexiconEdit();
+  }
+
+  function confirmLexiconRollback() {
+    if (lexiconEditApplyBusy) {
+      showToast('正在应用改动，请稍后再回档。', 'error');
+      return;
+    }
+    const pack = getLexiconEditPack(lexiconEditRollbackTarget);
+    if (!pack) return;
+    const restoreProgress = Boolean(lexiconEditRollbackProgress);
+    const before = sanitizeLexiconSnapshot(pack.before);
+
+    state.userGroups = before.userGroups;
+    state.customWords = before.customWords;
+
+    if (restoreProgress && pack.progressBefore) {
+      state.progress = sanitizeProgress(pack.progressBefore.progress);
+      state.daily = sanitizeDaily(pack.progressBefore.daily);
+      if (Array.isArray(pack.progressBefore.selectedUnits)) {
+        state.selectedUnits = sanitizeSelectedUnits(pack.progressBefore.selectedUnits);
+      }
+    }
+    pruneSelectedUserGroupIds();
+    invalidateWordCache();
+    saveState();
+
+    pack.status = 'rolled-back';
+    pack.rolledBackAt = Date.now();
+    try {
+      saveLexiconEditPack(pack);
+    } catch (error) {
+      if (!lexiconEditPackWriteWarned) {
+        lexiconEditPackWriteWarned = true;
+        showToast('已回档，但回档记录更新失败：' + (error.message || '存储空间不足'), 'error');
+      }
+    }
+    lexiconEditRollbackTarget = '';
+    lexiconEditRollbackProgress = false;
+    lexiconEditPreview = null;
+    lexiconEditError = '';
+    renderLexiconEdit();
+    showToast(restoreProgress
+      ? '已回档，并恢复当时的学习进度。'
+      : '已回档到修改前的分组和自定义词，当前学习进度保留。');
+  }
+
+  function downloadJsonFile(filename, payload) {
+    try {
+      const blob = new Blob([JSON.stringify(payload, null, 2) + '\n'], {
+        type: 'application/json;charset=utf-8'
+      });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = filename;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(function () {
+        URL.revokeObjectURL(url);
+      }, 1200);
+      return true;
+    } catch (error) {
+      console.error('下载 JSON 失败：', error);
+      return false;
+    }
+  }
+
+  function downloadLexiconPackPart(packId, part) {
+    const pack = getLexiconEditPack(packId);
+    if (!pack) return;
+    const which = part === 'after' ? 'after' : 'before';
+    const snapshot = which === 'before' ? pack.before : pack.after;
+    if (!snapshot) {
+      showToast('这份快照还没有生成。', 'error');
+      return;
+    }
+    const payload = {
+      schemaVersion: 1,
+      kind: 'xiaodancici-lexicon-edit',
+      part: which,
+      partLabel: which === 'before' ? '未改' : '已改',
+      id: pack.id,
+      createdAt: formatShanghai(pack.createdAt),
+      timezone: 'Asia/Shanghai',
+      repository: GITHUB_REPO,
+      path: LEXICON_EDIT_DIR + pack.id + '.json',
+      request: pack.request,
+      summary: pack.summary,
+      userGroups: snapshot.userGroups,
+      customWords: snapshot.customWords
+    };
+    if (downloadJsonFile('xiaodancici-lexicon-edit-' + pack.id + '-' + which + '.json', redactExportPayload(payload))) {
+      showToast(which === 'before' ? '已下载未改包。' : '已下载已改包。');
+    } else {
+      showToast('下载失败，请稍后再试。', 'error');
+    }
+  }
+
+  function lexiconUploadOps(pack) {
+    return sanitizeLexiconOps(pack.ops);
+  }
+
+  function buildLexiconPackPayload(pack) {
+    return redactExportPayload({
+      schemaVersion: 1,
+      kind: 'xiaodancici-lexicon-edit',
+      id: pack.id,
+      createdAt: formatShanghai(pack.createdAt),
+      timezone: 'Asia/Shanghai',
+      repository: GITHUB_REPO,
+      path: LEXICON_EDIT_DIR + pack.id + '.json',
+      request: pack.request,
+      summary: pack.summary,
+      recordStatus: pack.status,
+      before: {
+        userGroups: pack.before.userGroups,
+        customWords: pack.before.customWords
+      },
+      after: pack.after ? {
+        userGroups: pack.after.userGroups,
+        customWords: pack.after.customWords
+      } : null,
+      ops: lexiconUploadOps(pack),
+      addedCustomWords: pack.addedCustomWords,
+      updatedCustomWords: pack.updatedCustomWords
+    });
+  }
+
+  function putGithubFileAt(path, token, content, message, attempt) {
+    return githubContentsAt(path, 'GET', token).then(function (got) {
+      if (got.status === 401 || got.status === 403) {
+        throw new Error(githubErrorMessage(got.status, got.data));
+      }
+      let sha = '';
+      if (got.status === 200 && got.data && got.data.sha) {
+        sha = String(got.data.sha);
+      } else if (got.status !== 404) {
+        throw new Error(githubErrorMessage(got.status, got.data));
+      }
+
+      const body = {
+        message: message,
+        content: content,
+        branch: 'main'
+      };
+      if (sha) body.sha = sha;
+      return githubContentsAt(path, 'PUT', token, body).then(function (put) {
+        if (put.ok) return { unchanged: false, path: path };
+        if (put.status === 409 && isUnchangedContent(put.data)) return { unchanged: true, path: path };
+        if (put.status === 409 && attempt < 1) {
+          return putGithubFileAt(path, token, content, message, attempt + 1);
+        }
+        throw new Error(githubErrorMessage(put.status, put.data));
+      });
+    });
+  }
+
+  function uploadLexiconEditPack(packId) {
+    if (lexiconEditApplyBusy) {
+      showToast('正在应用改动，请稍后再上传。', 'error');
+      return;
+    }
+    if (lexiconEditUploadingId) {
+      showToast('正在上传，请稍候。');
+      return;
+    }
+    const pack = getLexiconEditPack(packId);
+    if (!pack) return;
+    if (!pack.after) {
+      showToast('这份记录还没有「已改」快照，暂时不能上传。', 'error');
+      return;
+    }
+    const token = readGithubToken();
+    if (!token) {
+      showToast('请先在设置页保存 GitHub 令牌，再上传改词数据包。', 'error');
+      return;
+    }
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      showToast('需要联网才能上传到 GitHub。', 'error');
+      return;
+    }
+
+    const path = LEXICON_EDIT_DIR + pack.id + '.json';
+    const commitSummary = redactSecretText(toText(pack.summary).replace(/\s+/g, ' ')).slice(0, 80) || pack.id;
+    let content = '';
+    try {
+      content = utf8ToBase64(JSON.stringify(buildLexiconPackPayload(pack), null, 2) + '\n');
+    } catch (error) {
+      showToast('上传失败：无法整理改词数据包。', 'error');
+      return;
+    }
+
+    lexiconEditUploadingId = pack.id;
+    renderLexiconEdit();
+    putGithubFileAt(path, token, content, 'lexicon edit: ' + commitSummary, 0).then(function (result) {
+      lexiconEditUploadingId = '';
+      pack.uploadedAt = Date.now();
+      pack.uploadedPath = path;
+      try {
+        saveLexiconEditPack(pack);
+      } catch (error) {
+        if (!lexiconEditPackWriteWarned) {
+          lexiconEditPackWriteWarned = true;
+          showToast('已上传，但本机记录更新失败：' + (error.message || '存储空间不足'), 'error');
+        }
+      }
+      if (currentRoute === 'lexicon-edit') renderLexiconEdit();
+      showToast(result && result.unchanged ? '仓库里已是最新，无需重复提交。' : '已上传到 ' + path);
+    }).catch(function (error) {
+      lexiconEditUploadingId = '';
+      if (currentRoute === 'lexicon-edit') renderLexiconEdit();
+      const message = error && error.message ? error.message : '上传失败，请稍后再试。';
+      showToast(message, 'error');
+    });
+  }
+
   function enrichReadingOov(passage) {
     const text = String(passage || '');
     if (!text) return;
@@ -6731,7 +8331,7 @@
           '</div>' +
           '<div class="settings-body">' +
             '<a class="btn btn-primary btn-block watch-download-btn" href="downloads/xiaodancici-watch-armeabi-v7a.apk" download>' + icon('download', 17) + '下载 Watch 版 APK（armeabi-v7a）</a>' +
-            '<p class="watch-download-hint">已签名 APK · v1.0.23 · 仅含 armeabi-v7a · 适合 OPPO Watch 3 等 32 位手表</p>' +
+            '<p class="watch-download-hint">已签名 APK · v1.0.24 · 仅含 armeabi-v7a · 适合 OPPO Watch 3 等 32 位手表</p>' +
           '</div>' +
         '</section>' +
 
@@ -7294,8 +8894,8 @@
   }
 
   function syncNavigation(route) {
-    // “选择词书”是首页的子页面，底部导航仍高亮首页。
-    const tabRoute = route === 'books' ? 'home' : route;
+    // “选择词书”是首页的子页面，底部导航仍高亮首页；改词页是词表的子页面。
+    const tabRoute = route === 'books' ? 'home' : (route === 'lexicon-edit' ? 'browse' : route);
     document.querySelectorAll('[data-nav]').forEach(function (button) {
       if (!button.classList.contains('tab-item')) return;
       const active = button.getAttribute('data-nav') === tabRoute;
@@ -7320,6 +8920,7 @@
     else if (currentRoute === 'stats') renderStats();
     else if (currentRoute === 'settings') renderSettings();
     else if (currentRoute === 'books') renderBooks();
+    else if (currentRoute === 'lexicon-edit') renderLexiconEdit();
   }
 
   function applyRoute() {
@@ -7348,6 +8949,10 @@
       reviewBrowse = null;
       reviewListen = null;
       maybeAutoUploadProgress();
+    }
+    if (previousRoute === 'lexicon-edit' && route !== 'lexicon-edit') {
+      // 离开时收起回档确认，但保留预览，方便去设置保存令牌后回来继续。
+      lexiconEditRollbackTarget = '';
     }
 
     currentRoute = route;
@@ -7650,6 +9255,25 @@
       renameUserGroup(actionEl.getAttribute('data-group-id'));
     } else if (action === 'group-delete') {
       deleteUserGroup(actionEl.getAttribute('data-group-id'));
+    } else if (action === 'generate-lexicon-edit') {
+      generateLexiconEditPreview();
+    } else if (action === 'confirm-lexicon-edit') {
+      confirmLexiconEditApply();
+    } else if (action === 'cancel-lexicon-edit') {
+      lexiconEditPreview = null;
+      lexiconEditError = '';
+      renderLexiconEdit();
+    } else if (action === 'lexicon-pack-download') {
+      downloadLexiconPackPart(actionEl.getAttribute('data-pack-id'), actionEl.getAttribute('data-part'));
+    } else if (action === 'lexicon-pack-rollback') {
+      startLexiconRollback(actionEl.getAttribute('data-pack-id'));
+    } else if (action === 'lexicon-rollback-confirm') {
+      confirmLexiconRollback();
+    } else if (action === 'lexicon-rollback-cancel') {
+      lexiconEditRollbackTarget = '';
+      renderLexiconEdit();
+    } else if (action === 'lexicon-pack-upload') {
+      uploadLexiconEditPack(actionEl.getAttribute('data-pack-id'));
     }
   }
 
@@ -7670,6 +9294,8 @@
       renderBrowseList();
     } else if (target.id === 'custom-word-gen-input') {
       customWordInput = target.value;
+    } else if (target.id === 'lexicon-edit-input') {
+      lexiconEditInput = target.value;
     }
   }
 
@@ -7709,6 +9335,8 @@
       browseGroupFilter = target.value || 'all';
       browseLimit = BROWSE_PAGE_SIZE;
       renderBrowseList();
+    } else if (target.id === 'lexicon-rollback-progress') {
+      lexiconEditRollbackProgress = target.checked;
     }
   }
 
