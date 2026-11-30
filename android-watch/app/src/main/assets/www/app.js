@@ -94,6 +94,11 @@
   // 人名地名等专有名词独立成册，词表可浏览，但不出现在「勾选单元生词」里。
   const PROPER_BOOK_ID = 'proper-nouns';
   const PROPER_UNIT_ID = 'proper-nouns-u0';
+  // 自建分组是叠加在词库上的“成员名单”，不改变词本身的 book / unit。
+  const USER_GROUP_ID_PREFIX = 'ug:';
+  const USER_GROUP_BOOK_ID = 'user-groups';
+  const USER_GROUP_BOOK_NAME = '我的分组';
+  const USER_GROUP_NAME_MAX = 30;
   // 未保存过选择时的默认单元：必修第一册 Welcome Unit。
   const DEFAULT_UNIT_ID = 'compulsory-1-u0';
 
@@ -116,7 +121,10 @@
     chart: '<path d="M4 20V11"/><path d="M10 20V4"/><path d="M16 20v-6"/><path d="M22 20H2"/>',
     clock: '<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/>',
     sparkle: '<path d="m12 3 1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8Z"/><path d="m19 16 .8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8Z"/>',
-    read: '<path d="M6 3.5h9l3 3V20.5H6z"/><path d="M15 3.5V7h4"/><path d="M8.5 11h7"/><path d="M8.5 14.5h7"/><path d="M8.5 18h4"/>'
+    read: '<path d="M6 3.5h9l3 3V20.5H6z"/><path d="M15 3.5V7h4"/><path d="M8.5 11h7"/><path d="M8.5 14.5h7"/><path d="M8.5 18h4"/>',
+    plus: '<path d="M12 5v14"/><path d="M5 12h14"/>',
+    edit: '<path d="M4 20h4L18.5 9.5a2.1 2.1 0 0 0-3-3L5 17z"/><path d="m13.5 6.5 3 3"/>',
+    folder: '<path d="M3 7.5A2.5 2.5 0 0 1 5.5 5H10l2 2h6.5A2.5 2.5 0 0 1 21 9.5v7A2.5 2.5 0 0 1 18.5 19h-13A2.5 2.5 0 0 1 3 16.5z"/>'
   };
 
   /* ---------- DOM ---------- */
@@ -157,6 +165,7 @@
   let browseFreqFilter = 'all';
   let browseBookFilter = 'all';
   let browseUnitFilter = 'all';
+  let browseGroupFilter = 'all';
   let browseLimit = BROWSE_PAGE_SIZE;
   let expandedBooks = null;
   let toastTimer = null;
@@ -374,6 +383,8 @@
       progress: Object.create(null),
       daily: Object.create(null),
       customWords: [],
+      // 自建分组：{ id: 'ug:…', name, wordIds: [] }，只记录成员，不改词本身的册/单元。
+      userGroups: [],
       // null 表示从未保存过选择，使用默认单元；空数组表示用户主动一个都不选。
       selectedUnits: null
     };
@@ -657,6 +668,72 @@
     return result;
   }
 
+  // 册 / 单元 id 不允许被自建分组占用，避免选择逻辑混淆。
+  function getReservedStateIds() {
+    const ids = new Set([
+      CUSTOM_BOOK_ID,
+      CUSTOM_UNIT_ID,
+      PROPER_BOOK_ID,
+      PROPER_UNIT_ID,
+      USER_GROUP_BOOK_ID
+    ]);
+    const books = Array.isArray(window.BOOKS) ? window.BOOKS : [];
+    books.forEach(function (rawBook) {
+      if (!rawBook || typeof rawBook !== 'object') return;
+      const bookId = toText(rawBook.id);
+      if (bookId) ids.add(bookId);
+      (Array.isArray(rawBook.units) ? rawBook.units : []).forEach(function (rawUnit) {
+        if (!rawUnit || typeof rawUnit !== 'object') return;
+        const unitId = toText(rawUnit.id);
+        if (unitId) ids.add(unitId);
+      });
+    });
+    return ids;
+  }
+
+  function nextUserGroupId(existingIds) {
+    let index = 1;
+    let id = USER_GROUP_ID_PREFIX + index;
+    while (existingIds.has(id)) {
+      index += 1;
+      id = USER_GROUP_ID_PREFIX + index;
+    }
+    return id;
+  }
+
+  function sanitizeUserGroups(raw) {
+    if (!Array.isArray(raw)) return [];
+    const usedIds = getReservedStateIds();
+    const result = [];
+
+    raw.forEach(function (item) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) return;
+      const name = toText(item.name).replace(/\s+/g, ' ').trim().slice(0, USER_GROUP_NAME_MAX);
+      if (!name) return;
+
+      let id = toText(item.id);
+      if (id.indexOf(USER_GROUP_ID_PREFIX) !== 0 || id === USER_GROUP_ID_PREFIX || usedIds.has(id)) {
+        id = nextUserGroupId(usedIds);
+      }
+      usedIds.add(id);
+
+      const wordIds = [];
+      const seen = new Set();
+      if (Array.isArray(item.wordIds)) {
+        item.wordIds.forEach(function (rawWordId) {
+          const wordId = toText(rawWordId);
+          if (!wordId || seen.has(wordId)) return;
+          seen.add(wordId);
+          wordIds.push(wordId);
+        });
+      }
+
+      result.push({ id: id, name: name, wordIds: wordIds });
+    });
+
+    return result;
+  }
+
   function getHiddenPickerUnitIds() {
     const ids = new Set();
     const books = Array.isArray(window.BOOKS) ? window.BOOKS : [];
@@ -694,13 +771,24 @@
       throw new Error('备份内容不是有效的对象');
     }
 
+    const userGroups = sanitizeUserGroups(raw.userGroups);
+    const groupIds = new Set(userGroups.map(function (group) {
+      return group.id;
+    }));
+    const selectedUnits = sanitizeSelectedUnits(raw.selectedUnits);
+    // 旧备份没有 userGroups 时视为空；已不存在的分组 id 从选择里清掉。
+    const cleanSelectedUnits = selectedUnits === null ? null : selectedUnits.filter(function (id) {
+      return id.indexOf(USER_GROUP_ID_PREFIX) !== 0 || groupIds.has(id);
+    });
+
     return {
       version: 1,
       settings: sanitizeSettings(raw.settings),
       progress: sanitizeProgress(raw.progress),
       daily: sanitizeDaily(raw.daily),
       customWords: sanitizeCustomWords(raw.customWords),
-      selectedUnits: sanitizeSelectedUnits(raw.selectedUnits)
+      userGroups: userGroups,
+      selectedUnits: cleanSelectedUnits
     };
   }
 
@@ -799,7 +887,7 @@
 
   /* ---------- 词书与选择 ---------- */
 
-  // 返回内置七册（外加有自定义词时的“自定义”册）的规范化结构。
+  // 返回内置七册（外加有自定义词时的“自定义”册、有自建分组时的“我的分组”册）的规范化结构。
   function getBooks() {
     const books = [];
     const seenBooks = new Set();
@@ -848,6 +936,29 @@
       });
     }
 
+    // 自建分组作为「我的分组」册出现在选择词书里；组内失效 id 不计入词数。
+    if (state.userGroups.length && !seenBooks.has(USER_GROUP_BOOK_ID)) {
+      const wordMap = getWordData().map;
+      books.push({
+        id: USER_GROUP_BOOK_ID,
+        name: USER_GROUP_BOOK_NAME,
+        units: state.userGroups.map(function (group) {
+          let count = 0;
+          group.wordIds.forEach(function (wordId) {
+            if (wordMap.has(wordId)) count += 1;
+          });
+          return {
+            id: group.id,
+            title: group.name,
+            n: count
+          };
+        }),
+        isCustom: false,
+        isUserGroups: true,
+        hiddenFromPicker: false
+      });
+    }
+
     return books;
   }
 
@@ -883,6 +994,58 @@
     return new Set(getSelectedUnits());
   }
 
+  /* ---------- 自建分组 ---------- */
+
+  function getUserGroup(groupId) {
+    if (!groupId) return null;
+    for (let index = 0; index < state.userGroups.length; index += 1) {
+      if (state.userGroups[index].id === groupId) return state.userGroups[index];
+    }
+    return null;
+  }
+
+  function getWordStableId(word) {
+    if (!word) return '';
+    return toText(word.id || word.key);
+  }
+
+  function getUserGroupWordCount(group) {
+    if (!group) return 0;
+    const wordMap = getWordData().map;
+    let count = 0;
+    group.wordIds.forEach(function (wordId) {
+      if (wordMap.has(wordId)) count += 1;
+    });
+    return count;
+  }
+
+  function getWordUserGroups(word) {
+    const wordId = getWordStableId(word);
+    if (!wordId) return [];
+    return state.userGroups.filter(function (group) {
+      return group.wordIds.indexOf(wordId) !== -1;
+    });
+  }
+
+  function isWordInUserGroup(word, groupId) {
+    const group = getUserGroup(groupId);
+    const wordId = getWordStableId(word);
+    return Boolean(group && wordId && group.wordIds.indexOf(wordId) !== -1);
+  }
+
+  // 词的原始 unit 被选中，或词属于某个被选中的自建分组，都算在学新词范围内。
+  function wordInSelectedScope(word, selectedSet) {
+    if (!word || !selectedSet) return false;
+    if (selectedSet.has(word.unit || '')) return true;
+    const wordId = getWordStableId(word);
+    if (!wordId) return false;
+    for (let index = 0; index < state.userGroups.length; index += 1) {
+      const group = state.userGroups[index];
+      if (selectedSet.has(group.id) && group.wordIds.indexOf(wordId) !== -1) return true;
+    }
+    return false;
+  }
+
   function getSelectionSummary() {
     const selected = getSelectedUnitSet();
     const units = [];
@@ -901,7 +1064,7 @@
     });
 
     const wordCount = getActiveWords().filter(function (word) {
-      return selected.has(word.unit || '');
+      return wordInSelectedScope(word, selected);
     }).length;
 
     return {
@@ -993,7 +1156,7 @@
   function getNewWords() {
     const selected = getSelectedUnitSet();
     return getActiveWords().filter(function (word) {
-      return selected.has(word.unit || '') && !getProgress(word);
+      return wordInSelectedScope(word, selected) && !getProgress(word);
     });
   }
 
@@ -2089,9 +2252,9 @@
       return Boolean(text) && text.toLowerCase() !== correctText.toLowerCase();
     };
 
-    // 优先使用所选单元内的词做干扰项，不够时再从整个词库补齐。
+    // 优先使用所选单元 / 分组内的词做干扰项，不够时再从整个词库补齐。
     let pool = allWords.filter(function (candidate) {
-      return selectedUnits.has(candidate.unit || '') && isUsable(candidate);
+      return wordInSelectedScope(candidate, selectedUnits) && isUsable(candidate);
     });
     if (pool.length < 2) pool = allWords.filter(isUsable);
 
@@ -3064,6 +3227,85 @@
     return statusKey === filter;
   }
 
+  function browseGroupOptionsHtml() {
+    let html = '<option value="all"' + (browseGroupFilter === 'all' ? ' selected' : '') + '>全部</option>';
+    state.userGroups.forEach(function (group) {
+      html += '<option value="' + escapeAttr(group.id) + '"' +
+        (browseGroupFilter === group.id ? ' selected' : '') + '>' +
+        escapeHtml(group.name) + '（' + getUserGroupWordCount(group) + ' 词）</option>';
+    });
+    return html;
+  }
+
+  function browseGroupsHtml() {
+    let html =
+      '<section class="browse-groups" id="browse-groups" aria-labelledby="browse-groups-title">' +
+        '<div class="browse-groups-head">' +
+          '<div class="browse-groups-copy">' +
+            '<h2 class="browse-groups-title" id="browse-groups-title">我的分组</h2>' +
+            '<p class="browse-groups-desc">把任意词加进一个或多个分组；到「选择词书」勾选分组后，学新词会从这些分组抽取。</p>' +
+          '</div>' +
+          '<button class="btn btn-secondary browse-group-new" type="button" data-action="group-create">' +
+            icon('plus', 15) + '新建分组</button>' +
+        '</div>';
+
+    if (!state.userGroups.length) {
+      html += '<p class="browse-groups-empty">还没有分组。点「新建分组」，再在词条下方勾选要加入的词。</p>';
+    } else {
+      html += '<ul class="group-manage-list">';
+      state.userGroups.forEach(function (group) {
+        html +=
+          '<li class="group-manage-item" data-group-id="' + escapeAttr(group.id) + '">' +
+            '<span class="group-manage-main">' +
+              '<span class="group-manage-name">' + escapeHtml(group.name) + '</span>' +
+              '<span class="group-manage-count">' + getUserGroupWordCount(group) + ' 词</span>' +
+            '</span>' +
+            '<span class="group-manage-actions">' +
+              '<button class="group-mini-btn" type="button" data-action="group-rename" data-group-id="' + escapeAttr(group.id) + '">改名</button>' +
+              '<button class="group-mini-btn is-danger" type="button" data-action="group-delete" data-group-id="' + escapeAttr(group.id) + '">删除</button>' +
+            '</span>' +
+          '</li>';
+      });
+      html += '</ul>';
+    }
+
+    return html + '</section>';
+  }
+
+  function wordGroupTagsHtml(word) {
+    const groups = getWordUserGroups(word);
+    if (!groups.length) return '';
+    return '<span class="vocab-groups">' + groups.map(function (group) {
+      return '<span class="vocab-group-tag">' + escapeHtml(group.name) + '</span>';
+    }).join('') + '</span>';
+  }
+
+  function wordGroupControlsHtml(word) {
+    if (!state.userGroups.length) {
+      return '<div class="vocab-group-empty-row">' +
+        '<span class="vocab-group-empty-text">还没有分组</span>' +
+        '<button class="vocab-group-create" type="button" data-action="group-create">先新建分组</button>' +
+      '</div>';
+    }
+
+    const wordId = getWordStableId(word);
+    const joinedCount = getWordUserGroups(word).length;
+    const options = state.userGroups.map(function (group) {
+      const checked = group.wordIds.indexOf(wordId) !== -1;
+      return '<label class="vocab-group-option">' +
+        '<input type="checkbox" data-group-word-toggle="' + escapeAttr(group.id) + '" data-word-id="' + escapeAttr(wordId) + '"' + (checked ? ' checked' : '') + '>' +
+        '<span class="vocab-group-option-name">' + escapeHtml(group.name) + '</span>' +
+      '</label>';
+    }).join('');
+
+    return '<details class="vocab-group-pick">' +
+      '<summary class="vocab-group-summary">' + icon('folder', 14) +
+        '<span>分组</span><span class="vocab-group-count">' + (joinedCount ? '已加入 ' + joinedCount : '未加入') + '</span>' +
+      '</summary>' +
+      '<div class="vocab-group-panel">' + options + '</div>' +
+    '</details>';
+  }
+
   function browseRowHtml(word, status) {
     const progress = getProgress(word);
     const phonetic = formatPhonetic(word.ph);
@@ -3092,7 +3334,9 @@
           '<div class="vocab-meta">' +
             '<span class="vocab-tag">' + escapeHtml(word.tag) + '</span>' +
             '<span class="vocab-stage">· ' + escapeHtml(stageText) + '</span>' +
+            wordGroupTagsHtml(word) +
           '</div>' +
+          wordGroupControlsHtml(word) +
         '</div>' +
         '<div class="vocab-side">' +
           '<span class="vocab-status ' + status.className + '">' + status.label + '</span>' +
@@ -3126,6 +3370,12 @@
     const listEl = document.getElementById('browse-list');
     if (!listEl) return;
 
+    if (browseGroupFilter !== 'all' && !getUserGroup(browseGroupFilter)) {
+      browseGroupFilter = 'all';
+      const groupSelect = document.getElementById('browse-group-filter');
+      if (groupSelect) groupSelect.value = 'all';
+    }
+
     const allWords = getActiveWords();
     const query = browseQuery.trim().toLowerCase();
     const now = Date.now();
@@ -3133,8 +3383,9 @@
       const status = getStatusInfo(word, now);
       const bookOk = browseBookFilter === 'all' || (word.book || '') === browseBookFilter;
       const unitOk = browseUnitFilter === 'all' || (word.unit || '') === browseUnitFilter;
+      const groupOk = browseGroupFilter === 'all' || isWordInUserGroup(word, browseGroupFilter);
       const freqOk = browseFreqFilter === 'all' || word.freq === browseFreqFilter;
-      return bookOk && unitOk && freqOk && matchesFilter(status.key, browseFilter) && wordMatches(word, query);
+      return bookOk && unitOk && groupOk && freqOk && matchesFilter(status.key, browseFilter) && wordMatches(word, query);
     });
     const groupByFreq = browseFilter === 'mastered' && browseFreqFilter === 'all';
     let ordered = filtered;
@@ -3153,7 +3404,8 @@
         browseFilter !== 'all' ||
         browseFreqFilter !== 'all' ||
         browseBookFilter !== 'all' ||
-        browseUnitFilter !== 'all';
+        browseUnitFilter !== 'all' ||
+        browseGroupFilter !== 'all';
       listEl.innerHTML =
         '<div class="empty-state">' +
           '<span class="empty-icon">' + icon(allWords.length ? 'search' : 'book', 23) + '</span>' +
@@ -3204,6 +3456,8 @@
     const books = getBooks();
     return '<option value="all"' + (browseBookFilter === 'all' ? ' selected' : '') + '>全部册</option>' +
       books.map(function (book) {
+        // 自建分组由单独的「分组」筛选处理，不混进册 / 单元筛选。
+        if (book.id === USER_GROUP_BOOK_ID) return '';
         return '<option value="' + escapeAttr(book.id) + '"' +
           (browseBookFilter === book.id ? ' selected' : '') + '>' +
           escapeHtml(book.name) + '</option>';
@@ -3213,6 +3467,7 @@
   function browseUnitOptionsHtml() {
     let html = '<option value="all"' + (browseUnitFilter === 'all' ? ' selected' : '') + '>全部单元</option>';
     getBooks().forEach(function (book) {
+      if (book.id === USER_GROUP_BOOK_ID) return;
       if (browseBookFilter !== 'all' && book.id !== browseBookFilter) return;
       if (!book.units.length) return;
       html += '<optgroup label="' + escapeAttr(book.name) + '">';
@@ -3264,9 +3519,10 @@
           '<div>' +
             '<p class="page-kicker">词库 · ' + words.length + ' 个词</p>' +
             '<h1 class="page-title">词表浏览</h1>' +
-            '<p class="page-sub">搜索单词，或按册、单元和学习状态筛选。点小喇叭即可听发音。</p>' +
+            '<p class="page-sub">可自建分组，把任意词加进去；在「选择词书」里勾选分组后，学新词会从这些分组抽取。</p>' +
           '</div>' +
         '</header>' +
+        browseGroupsHtml() +
         '<div class="search-box">' +
           '<span class="search-icon">' + icon('search', 19) + '</span>' +
           '<input class="search-input" id="browse-search" type="search" autocomplete="off" spellcheck="false" placeholder="搜索单词、释义或标签" aria-label="搜索单词" value="' + escapeAttr(browseQuery) + '">' +
@@ -3291,6 +3547,11 @@
           '<label class="filter-field"><span class="filter-label">单元</span>' +
             '<select class="filter-select" id="browse-unit-filter" aria-label="按单元筛选">' + browseUnitOptionsHtml() + '</select>' +
           '</label>' +
+          (state.userGroups.length
+            ? '<label class="filter-field"><span class="filter-label">分组</span>' +
+                '<select class="filter-select" id="browse-group-filter" aria-label="按自建分组筛选">' + browseGroupOptionsHtml() + '</select>' +
+              '</label>'
+            : '') +
         '</div>' +
         '<p class="browse-summary" id="browse-summary"></p>' +
         '<div class="vocab-list" id="browse-list"></div>' +
@@ -3324,6 +3585,172 @@
       button.setAttribute('aria-pressed', String(isActive));
     });
     renderBrowseList();
+  }
+
+  /* ---------- 自建分组操作 ---------- */
+
+  function promptUserGroupName(initialName) {
+    const answer = window.prompt('分组名称（最多 ' + USER_GROUP_NAME_MAX + ' 个字）', initialName || '');
+    if (answer === null) return null;
+    const name = toText(answer).replace(/\s+/g, ' ');
+    if (!name) {
+      showToast('分组名称不能为空。', 'error');
+      return null;
+    }
+    if (name.length > USER_GROUP_NAME_MAX) {
+      showToast('分组名称最多 ' + USER_GROUP_NAME_MAX + ' 个字。', 'error');
+      return null;
+    }
+    return name;
+  }
+
+  function createUserGroup() {
+    const name = promptUserGroupName('');
+    if (name === null) return;
+
+    const usedIds = getReservedStateIds();
+    state.userGroups.forEach(function (group) {
+      usedIds.add(group.id);
+    });
+    state.userGroups.push({
+      id: nextUserGroupId(usedIds),
+      name: name,
+      wordIds: []
+    });
+    saveState();
+    renderBrowse();
+    showToast('已新建分组「' + name + '」');
+  }
+
+  function renameUserGroup(groupId) {
+    const group = getUserGroup(groupId);
+    if (!group) return;
+    const name = promptUserGroupName(group.name);
+    if (name === null || name === group.name) return;
+
+    group.name = name;
+    saveState();
+    renderBrowse();
+    showToast('分组已改名为「' + name + '」');
+  }
+
+  function deleteUserGroup(groupId) {
+    const group = getUserGroup(groupId);
+    if (!group) return;
+    const confirmed = window.confirm(
+      '确定删除分组「' + group.name + '」吗？删除分组不会删除词库里的词，学习进度保留。'
+    );
+    if (!confirmed) return;
+
+    const groupName = group.name;
+    state.userGroups = state.userGroups.filter(function (item) {
+      return item.id !== groupId;
+    });
+    // 只从选择里去掉这个分组 id，不碰 customWords / 内置词 / progress。
+    if (Array.isArray(state.selectedUnits)) {
+      state.selectedUnits = state.selectedUnits.filter(function (item) {
+        return item !== groupId;
+      });
+    }
+    if (browseGroupFilter === groupId) browseGroupFilter = 'all';
+    saveState();
+    renderBrowse();
+    showToast('已删除分组「' + groupName + '」');
+  }
+
+  // 就地刷新顶部「我的分组」词数和分组筛选下拉里的词数，不重绘整个词表。
+  function syncBrowseUserGroupCounts() {
+    const groupsEl = document.getElementById('browse-groups');
+    if (groupsEl) {
+      groupsEl.querySelectorAll('.group-manage-item').forEach(function (item) {
+        const group = getUserGroup(item.getAttribute('data-group-id'));
+        const countEl = item.querySelector('.group-manage-count');
+        if (group && countEl) countEl.textContent = getUserGroupWordCount(group) + ' 词';
+      });
+    }
+
+    const groupSelect = document.getElementById('browse-group-filter');
+    if (groupSelect) {
+      state.userGroups.forEach(function (group) {
+        const option = groupSelect.querySelector('option[value="' + group.id + '"]');
+        if (option) option.textContent = group.name + '（' + getUserGroupWordCount(group) + ' 词）';
+      });
+    }
+  }
+
+  // 就地更新某个词所在行的分组标签、勾选状态和「分组」按钮上的已加入数量。
+  function updateBrowseWordGroupUi(wordId) {
+    const word = getWordData().map.get(wordId);
+    if (!word) return;
+
+    const listEl = document.getElementById('browse-list');
+    if (listEl) {
+      const inputs = listEl.querySelectorAll('input[data-word-id]');
+      for (let index = 0; index < inputs.length; index += 1) {
+        if (inputs[index].getAttribute('data-word-id') !== wordId) continue;
+        const row = inputs[index].closest('.vocab-row');
+        if (!row) continue;
+
+        row.querySelectorAll('input[data-group-word-toggle]').forEach(function (input) {
+          const group = getUserGroup(input.getAttribute('data-group-word-toggle'));
+          if (group) input.checked = group.wordIds.indexOf(wordId) !== -1;
+        });
+
+        const countEl = row.querySelector('.vocab-group-count');
+        if (countEl) {
+          const joinedCount = getWordUserGroups(word).length;
+          countEl.textContent = joinedCount ? '已加入 ' + joinedCount : '未加入';
+        }
+
+        const metaEl = row.querySelector('.vocab-meta');
+        if (metaEl) {
+          const tagsEl = metaEl.querySelector('.vocab-groups');
+          const tagsHtml = wordGroupTagsHtml(word);
+          if (tagsHtml) {
+            if (tagsEl) tagsEl.outerHTML = tagsHtml;
+            else metaEl.insertAdjacentHTML('beforeend', tagsHtml);
+          } else if (tagsEl) {
+            tagsEl.remove();
+          }
+        }
+      }
+    }
+
+    syncBrowseUserGroupCounts();
+  }
+
+  function toggleWordInUserGroup(groupId, wordId, checked) {
+    const group = getUserGroup(groupId);
+    if (!group || !wordId) return;
+
+    const word = getWordData().map.get(wordId);
+    // 记录操作前该词是否匹配当前分组筛选，用于判断是否需要刷新列表。
+    const wasMatchingGroupFilter = Boolean(
+      word && browseGroupFilter !== 'all' && isWordInUserGroup(word, browseGroupFilter)
+    );
+
+    if (checked) {
+      if (!getWordData().map.has(wordId)) return;
+      if (group.wordIds.indexOf(wordId) === -1) group.wordIds.push(wordId);
+    } else {
+      group.wordIds = group.wordIds.filter(function (item) {
+        return item !== wordId;
+      });
+    }
+    saveState();
+
+    // 不整页重绘：就地更新该词所在行、分组词数和筛选下拉，保留滚动位置与展开的分组面板。
+    updateBrowseWordGroupUi(wordId);
+
+    // 只有当前正按分组筛选、且这次操作让该词不再匹配时，才刷新列表（仍保持滚动位置）。
+    if (wasMatchingGroupFilter) {
+      const updatedWord = getWordData().map.get(wordId);
+      if (!updatedWord || !isWordInUserGroup(updatedWord, browseGroupFilter)) {
+        const scrollY = window.scrollY;
+        renderBrowseList();
+        window.scrollTo(0, scrollY);
+      }
+    }
   }
 
   function updateSearchClearButton() {
@@ -4152,7 +4579,7 @@
       }
       const restorable = parsed && typeof parsed === 'object' && (
         parsed.data ||
-        ['settings', 'progress', 'daily', 'customWords', 'selectedUnits'].some(function (key) {
+        ['settings', 'progress', 'daily', 'customWords', 'userGroups', 'selectedUnits'].some(function (key) {
           return Object.prototype.hasOwnProperty.call(parsed, key);
         })
       );
@@ -6304,7 +6731,7 @@
           '</div>' +
           '<div class="settings-body">' +
             '<a class="btn btn-primary btn-block watch-download-btn" href="downloads/xiaodancici-watch-armeabi-v7a.apk" download>' + icon('download', 17) + '下载 Watch 版 APK（armeabi-v7a）</a>' +
-            '<p class="watch-download-hint">已签名 APK · v1.0.22 · 仅含 armeabi-v7a · 适合 OPPO Watch 3 等 32 位手表</p>' +
+            '<p class="watch-download-hint">已签名 APK · v1.0.23 · 仅含 armeabi-v7a · 适合 OPPO Watch 3 等 32 位手表</p>' +
           '</div>' +
         '</section>' +
 
@@ -6475,7 +6902,7 @@
       throw new Error('备份内容格式不正确');
     }
 
-    const hasKnownField = ['settings', 'progress', 'daily', 'customWords', 'selectedUnits'].some(function (key) {
+    const hasKnownField = ['settings', 'progress', 'daily', 'customWords', 'userGroups', 'selectedUnits'].some(function (key) {
       return Object.prototype.hasOwnProperty.call(rawData, key);
     });
     if (!hasKnownField) {
@@ -6823,7 +7250,7 @@
   }
 
   function resetAllData() {
-    const confirmed = window.confirm('确定要清空所有学习记录、统计和自定义词，并恢复默认设置吗？此操作不可撤销。');
+    const confirmed = window.confirm('确定要清空所有学习记录、统计、自定义词和自建分组，并恢复默认设置吗？此操作不可撤销。');
     if (!confirmed) return;
 
     stopPronunciation();
@@ -6834,6 +7261,7 @@
     browseFilter = 'all';
     browseBookFilter = 'all';
     browseUnitFilter = 'all';
+    browseGroupFilter = 'all';
     browseLimit = BROWSE_PAGE_SIZE;
     expandedBooks = null;
 
@@ -7216,6 +7644,12 @@
       toggleBookPanel(actionEl.getAttribute('data-book'));
     } else if (action === 'clear-unit-selection') {
       clearUnitSelection();
+    } else if (action === 'group-create') {
+      createUserGroup();
+    } else if (action === 'group-rename') {
+      renameUserGroup(actionEl.getAttribute('data-group-id'));
+    } else if (action === 'group-delete') {
+      deleteUserGroup(actionEl.getAttribute('data-group-id'));
     }
   }
 
@@ -7247,6 +7681,12 @@
       toggleUnitSelection(target.getAttribute('data-unit-toggle'), target.checked);
     } else if (typeof target.hasAttribute === 'function' && target.hasAttribute('data-book-select-all')) {
       toggleBookSelection(target.getAttribute('data-book-select-all'), target.checked);
+    } else if (typeof target.hasAttribute === 'function' && target.hasAttribute('data-group-word-toggle')) {
+      toggleWordInUserGroup(
+        target.getAttribute('data-group-word-toggle'),
+        target.getAttribute('data-word-id'),
+        target.checked
+      );
     } else if (target.id === 'daily-new-input') {
       updateDailyNew(target.value);
     } else if (target.id === 'auto-pronounce-checkbox') {
@@ -7263,6 +7703,10 @@
       renderBrowseList();
     } else if (target.id === 'browse-unit-filter') {
       browseUnitFilter = target.value || 'all';
+      browseLimit = BROWSE_PAGE_SIZE;
+      renderBrowseList();
+    } else if (target.id === 'browse-group-filter') {
+      browseGroupFilter = target.value || 'all';
       browseLimit = BROWSE_PAGE_SIZE;
       renderBrowseList();
     }
