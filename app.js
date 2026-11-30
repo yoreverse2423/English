@@ -33,6 +33,10 @@
   const DEEPSEEK_KEY = 'bcz_deepseek_key';
   const DEEPSEEK_PREFS_KEY = 'bcz_deepseek_prefs';
   const READING_HISTORY_KEY = 'bcz_reading_history';
+  // 设置页折叠状态：只记录各板块开合，不含令牌、进度或其他数据。
+  const SETTINGS_FOLDS_KEY = 'bcz_settings_folds';
+  const SETTINGS_FOLD_KEYS = ['plan', 'custom', 'backup', 'sync', 'reading', 'reset', 'watch', 'secrets'];
+  const SETTINGS_FOLD_DEFAULT_OPEN = { plan: true, custom: true };
   const DEEPSEEK_ENDPOINT = 'https://api.deepseek.com/chat/completions';
   const DEEPSEEK_MODELS = ['deepseek-flash', 'deepseek-chat', 'deepseek-reasoner'];
   const DEEPSEEK_DEFAULT_MODEL = 'deepseek-flash';
@@ -8269,10 +8273,54 @@
     }
   }
 
+  function readSettingsFolds() {
+    const folds = {};
+    SETTINGS_FOLD_KEYS.forEach(function (key) {
+      folds[key] = Boolean(SETTINGS_FOLD_DEFAULT_OPEN[key]);
+    });
+    try {
+      const raw = window.localStorage.getItem(SETTINGS_FOLDS_KEY);
+      const parsed = raw ? JSON.parse(raw) : null;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        SETTINGS_FOLD_KEYS.forEach(function (key) {
+          if (typeof parsed[key] === 'boolean') folds[key] = parsed[key];
+        });
+      }
+    } catch (error) {
+      // 存储不可用或内容损坏时使用默认开合。
+    }
+    return folds;
+  }
+
+  function settingsFoldAttr(key, folds) {
+    const forced = key === 'custom' && (customWordGenBusy || customWordDraft || customWordGenError);
+    return forced || (folds && folds[key]) ? ' open' : '';
+  }
+
+  function saveSettingsFold(key, open) {
+    const folds = readSettingsFolds();
+    folds[key] = Boolean(open);
+    try {
+      window.localStorage.setItem(SETTINGS_FOLDS_KEY, JSON.stringify(folds));
+    } catch (error) {
+      // 折叠状态写不进去也不影响使用。
+    }
+  }
+
+  function bindSettingsFolds() {
+    if (!views.settings) return;
+    views.settings.querySelectorAll('details[data-settings-fold]').forEach(function (details) {
+      details.addEventListener('toggle', function () {
+        saveSettingsFold(details.getAttribute('data-settings-fold'), details.open);
+      });
+    });
+  }
+
   function renderSettings() {
     const customCount = state.customWords.length;
     const total = getActiveWords().length;
     const dailyNew = state.settings.dailyNew;
+    const folds = readSettingsFolds();
 
     views.settings.innerHTML =
       '<div class="page settings-page">' +
@@ -8280,15 +8328,16 @@
           '<div>' +
             '<p class="page-kicker">偏好与数据</p>' +
             '<h1 class="page-title">学习设置</h1>' +
-            '<p class="page-sub">调整节奏，备份记录，或把进度同步到 GitHub。访问令牌只保存在当前浏览器。</p>' +
+            '<p class="page-sub">常用设置在页面上方，下载与密钥收在最下面。点板块标题即可展开或收起；访问令牌只保存在当前浏览器。</p>' +
           '</div>' +
         '</header>' +
 
-        '<section class="settings-card" aria-labelledby="plan-title">' +
-          '<div class="settings-card-head">' +
+        '<details class="settings-card settings-fold" data-settings-fold="plan" aria-labelledby="plan-title"' + settingsFoldAttr('plan', folds) + '>' +
+          '<summary class="settings-card-head settings-fold-head">' +
             '<h2 class="settings-card-title" id="plan-title">学习计划</h2>' +
-            '<p class="settings-card-desc">每天的新词目标；达到后仍可继续学新词，复习在「复习」中单独进行。</p>' +
-          '</div>' +
+            '<span class="settings-card-desc">每天的新词目标；达到后仍可继续学新词，复习在「复习」中单独进行。</span>' +
+            '<span class="settings-fold-chevron" aria-hidden="true">' + icon('chevron-right', 18) + '</span>' +
+          '</summary>' +
           '<div class="setting-row">' +
             '<div class="setting-copy">' +
               '<span class="setting-title">每日新词</span>' +
@@ -8309,58 +8358,62 @@
               '<span class="switch-track" aria-hidden="true"></span>' +
             '</label>' +
           '</div>' +
-        '</section>' +
+        '</details>' +
 
-        '<section class="settings-card" aria-labelledby="backup-title">' +
-          '<div class="settings-card-head">' +
-            '<h2 class="settings-card-title" id="backup-title">备份与恢复</h2>' +
-            '<p class="settings-card-desc">导出 JSON 备份可在其他设备恢复学习进度。导入会覆盖当前全部数据。</p>' +
+        '<details class="settings-card settings-fold" data-settings-fold="custom" aria-labelledby="custom-title"' + settingsFoldAttr('custom', folds) + '>' +
+          '<summary class="settings-card-head settings-fold-head">' +
+            '<h2 class="settings-card-title" id="custom-title">自定义词</h2>' +
+            '<span class="settings-card-desc">当前词库共 ' + total + ' 个词，其中自定义词 ' + customCount + ' 个。</span>' +
+            '<span class="settings-fold-chevron" aria-hidden="true">' + icon('chevron-right', 18) + '</span>' +
+          '</summary>' +
+          '<div class="settings-body">' +
+            '<div class="custom-generate">' +
+              '<label class="sync-label" for="custom-word-gen-input">用 DeepSeek 生成</label>' +
+              '<div class="custom-generate-row">' +
+                '<input class="sync-token-input custom-generate-input" id="custom-word-gen-input" type="text" autocomplete="off" spellcheck="false" autocapitalize="off" autocorrect="off" placeholder="输入一个英文单词" aria-label="要生成词条的英文单词" value="' + escapeAttr(customWordInput) + '">' +
+                '<button class="btn btn-primary custom-generate-btn" type="button" data-action="generate-custom-word"' + (customWordGenBusy ? ' disabled' : '') + '>' +
+                  icon('sparkle', 17) + (customWordGenBusy ? '生成中…' : '生成') +
+                '</button>' +
+              '</div>' +
+              '<p class="sync-hint">需要联网，并使用已保存的 DeepSeek API Key。生成结果先预览，确认后才写入词库。</p>' +
+              (customWordGenError
+                ? '<p class="sync-status is-error" role="alert">' + escapeHtml(customWordGenError) + '</p>'
+                : '') +
+              (customWordDraft ? customWordPreviewHtml(customWordDraft) : '') +
+            '</div>' +
+            '<p class="custom-divider">或手动粘贴</p>' +
+            '<textarea class="custom-textarea" id="custom-words-input" spellcheck="false" placeholder="每行一个词，例如：&#10;serendipity|/ˌserənˈdɪpəti/|n. 意外发现珍奇事物的运气|a happy serendipity; by serendipity"></textarea>' +
+            '<p class="format-hint">每行格式：单词 | 音标 | 释义 | 搭配1;搭配2（后两项可省略）。释义开头可写 n. / v. / adj. 等词性。' +
+              '<code>wander|/ˈwɒndə(r)/|v. 漫步；闲逛|wander around; wander off</code>' +
+            '</p>' +
+            '<div class="button-row">' +
+              '<button class="btn btn-secondary" type="button" data-action="add-custom-words">' + icon('sparkle', 17) + '手动添加到词库</button>' +
+            '</div>' +
           '</div>' +
+        '</details>' +
+
+        '<details class="settings-card settings-fold" data-settings-fold="backup" aria-labelledby="backup-title"' + settingsFoldAttr('backup', folds) + '>' +
+          '<summary class="settings-card-head settings-fold-head">' +
+            '<h2 class="settings-card-title" id="backup-title">备份与恢复</h2>' +
+            '<span class="settings-card-desc">导出 JSON 备份可在其他设备恢复学习进度。导入会覆盖当前全部数据。</span>' +
+            '<span class="settings-fold-chevron" aria-hidden="true">' + icon('chevron-right', 18) + '</span>' +
+          '</summary>' +
           '<div class="settings-body">' +
             '<div class="button-row">' +
               '<button class="btn btn-secondary" type="button" data-action="export-backup">' + icon('download', 17) + '导出 JSON</button>' +
               '<button class="btn btn-secondary" type="button" data-action="import-backup">' + icon('upload', 17) + '导入 JSON</button>' +
             '</div>' +
           '</div>' +
-        '</section>' +
+        '</details>' +
 
-        '<section class="settings-card" aria-labelledby="watch-download-title">' +
-          '<div class="settings-card-head">' +
-            '<h2 class="settings-card-title" id="watch-download-title">手表离线安装包</h2>' +
-            '<p class="settings-card-desc">OPPO Watch 3 等手表需安装 <strong>32 位（armeabi-v7a）</strong> APK；用电脑 ADB 或甲壳虫等工具安装。包内已含词库，学新词 / 复习 / 词库可离线；阅读生成与 GitHub 同步需联网。</p>' +
-          '</div>' +
-          '<div class="settings-body">' +
-            '<a class="btn btn-primary btn-block watch-download-btn" href="downloads/xiaodancici-watch-armeabi-v7a.apk" download>' + icon('download', 17) + '下载 Watch 版 APK（armeabi-v7a）</a>' +
-            '<p class="watch-download-hint">已签名 APK · v1.0.24 · 仅含 armeabi-v7a · 适合 OPPO Watch 3 等 32 位手表</p>' +
-          '</div>' +
-        '</section>' +
-
-        '<section class="settings-card" aria-labelledby="github-sync-title">' +
-          '<div class="settings-card-head">' +
+        '<details class="settings-card settings-fold" data-settings-fold="sync" aria-labelledby="github-sync-title"' + settingsFoldAttr('sync', folds) + '>' +
+          '<summary class="settings-card-head settings-fold-head">' +
             '<h2 class="settings-card-title" id="github-sync-title">同步进度到 GitHub</h2>' +
-            '<p class="settings-card-desc">把学习进度写入 yoreverse2423/English 的 data/progress.json，也可以从仓库下载覆盖本机。上传与下载共用同一令牌，便于手机与手表互相同步。下载进度时会一并同步「今日 bot 任务」；bot 任务只读，上传进度不会写它。令牌只放在本机 localStorage，不会写进代码或仓库。</p>' +
-          '</div>' +
+            '<span class="settings-card-desc">把学习进度写入 yoreverse2423/English 的 data/progress.json，也可以从仓库下载覆盖本机。上传与下载共用同一令牌，便于手机与手表互相同步。</span>' +
+            '<span class="settings-fold-chevron" aria-hidden="true">' + icon('chevron-right', 18) + '</span>' +
+          '</summary>' +
           '<div class="settings-body">' +
-            '<ol class="sync-steps">' +
-              '<li>打开 <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener noreferrer">github.com/settings/personal-access-tokens/new</a>，新建细粒度个人访问令牌。</li>' +
-              '<li>仓库只勾选 <strong>yoreverse2423/English</strong>。</li>' +
-              '<li>Repository permissions 里把 Contents 设为 Read and write（读写）。</li>' +
-              '<li>生成后粘贴到下方并保存。需要换设备时，在新浏览器里再粘贴一次即可。</li>' +
-            '</ol>' +
-            '<label class="sync-label" for="github-token-input">GitHub 令牌</label>' +
-            secretInputHtml({
-              id: 'github-token-input',
-              placeholder: 'github_pat_…',
-              ariaLabel: 'GitHub 细粒度个人访问令牌',
-              toggleShowLabel: '显示令牌',
-              toggleHideLabel: '隐藏令牌',
-              copySource: 'github'
-            }) +
-            '<p class="sync-token-state" id="github-token-state">' + escapeHtml(tokenSavedText()) + '</p>' +
-            '<div class="button-row">' +
-              '<button class="btn btn-secondary" type="button" data-action="save-github-token">保存令牌</button>' +
-              '<button class="btn btn-ghost" type="button" data-action="clear-github-token">清除令牌</button>' +
-            '</div>' +
+            '<p class="sync-hint">GitHub 令牌在页面底部「密钥」中保存；上传和下载共用它。</p>' +
             '<div class="setting-row sync-auto-row">' +
               '<div class="setting-copy">' +
                 '<span class="setting-title">学习结束自动上传</span>' +
@@ -8382,14 +8435,80 @@
             '<p class="sync-hint">上传会写入 data/progress.json，不会改动 data/bot-assignments.json；下载会读取同一个进度文件，并先询问是否覆盖本机进度。「同步 bot 任务」只读取 bot 写的任务文件，与本机进度互不影响。进度文件里有导出时间（北京时间）、所选词书和单元、已学 / 已掌握 / 今日到期，以及每个词的阶段、下次复习时间、错词次数和最近一次结果，还有尚未掌握的难词列表。若已做过每日阅读，也会带上最近一篇的得分和解析。文件同时包含可恢复的完整学习数据，另一台设备下载后即可接着用。</p>' +
             '<p class="sync-status' + (githubSyncStatus.state && githubSyncStatus.state !== 'idle' ? ' is-' + githubSyncStatus.state : '') + '" id="github-sync-status" role="status" aria-live="polite">' + escapeHtml(syncStatusText()) + '</p>' +
           '</div>' +
-        '</section>' +
+        '</details>' +
 
-        '<section class="settings-card" aria-labelledby="deepseek-title">' +
-          '<div class="settings-card-head">' +
+        '<details class="settings-card settings-fold" data-settings-fold="reading" aria-labelledby="deepseek-title"' + settingsFoldAttr('reading', folds) + '>' +
+          '<summary class="settings-card-head settings-fold-head">' +
             '<h2 class="settings-card-title" id="deepseek-title">每日阅读 · DeepSeek</h2>' +
-            '<p class="settings-card-desc">API Key 只放在本机 localStorage，请求由浏览器直接发到 DeepSeek，不会写进代码或仓库。</p>' +
-          '</div>' +
+            '<span class="settings-card-desc">选择每日阅读使用的 DeepSeek 模型；API Key 在页面底部「密钥」中保存。</span>' +
+            '<span class="settings-fold-chevron" aria-hidden="true">' + icon('chevron-right', 18) + '</span>' +
+          '</summary>' +
           '<div class="settings-body">' +
+            '<label class="sync-label" for="deepseek-model-select">模型</label>' +
+            '<select class="reading-model-select" id="deepseek-model-select" aria-label="DeepSeek 模型">' +
+              DEEPSEEK_MODELS.map(function (model) {
+                const selected = model === readDeepseekModel() ? ' selected' : '';
+                const label = model === DEEPSEEK_DEFAULT_MODEL ? model + '（默认）' : model;
+                return '<option value="' + model + '"' + selected + '>' + label + '</option>';
+              }).join('') +
+            '</select>' +
+            '<p class="sync-hint">默认使用 deepseek-flash。每日阅读生成高考难度的原创短文和四道选择题；设置页「自定义词」也可用同一密钥生成单个词条。</p>' +
+          '</div>' +
+        '</details>' +
+
+        '<details class="settings-card settings-fold" data-settings-fold="reset" aria-labelledby="danger-title"' + settingsFoldAttr('reset', folds) + '>' +
+          '<summary class="settings-card-head settings-fold-head">' +
+            '<h2 class="settings-card-title" id="danger-title">重置</h2>' +
+            '<span class="settings-card-desc">清空学习记录、统计数据与自定义词，并恢复默认设置。</span>' +
+            '<span class="settings-fold-chevron" aria-hidden="true">' + icon('chevron-right', 18) + '</span>' +
+          '</summary>' +
+          '<div class="danger-row">' +
+            '<span class="settings-count">操作不可撤销</span>' +
+            '<button class="btn btn-danger btn-small" type="button" data-action="reset-data">' + icon('refresh', 16) + '重置全部数据</button>' +
+          '</div>' +
+        '</details>' +
+
+        '<details class="settings-card settings-fold" data-settings-fold="watch" aria-labelledby="watch-download-title"' + settingsFoldAttr('watch', folds) + '>' +
+          '<summary class="settings-card-head settings-fold-head">' +
+            '<h2 class="settings-card-title" id="watch-download-title">手表离线安装包</h2>' +
+            '<span class="settings-card-desc">OPPO Watch 3 等手表需安装 <strong>32 位（armeabi-v7a）</strong> APK；用电脑 ADB 或甲壳虫等工具安装。包内已含词库，学新词 / 复习 / 词库可离线；阅读生成与 GitHub 同步需联网。</span>' +
+            '<span class="settings-fold-chevron" aria-hidden="true">' + icon('chevron-right', 18) + '</span>' +
+          '</summary>' +
+          '<div class="settings-body">' +
+            '<a class="btn btn-primary btn-block watch-download-btn" href="downloads/xiaodancici-watch-armeabi-v7a.apk" download>' + icon('download', 17) + '下载 Watch 版 APK（armeabi-v7a）</a>' +
+            '<p class="watch-download-hint">已签名 APK · v1.0.25 · 仅含 armeabi-v7a · 适合 OPPO Watch 3 等 32 位手表</p>' +
+          '</div>' +
+        '</details>' +
+
+        '<details class="settings-card settings-fold" data-settings-fold="secrets" aria-labelledby="secrets-title"' + settingsFoldAttr('secrets', folds) + '>' +
+          '<summary class="settings-card-head settings-fold-head">' +
+            '<h2 class="settings-card-title" id="secrets-title">密钥</h2>' +
+            '<span class="settings-card-desc">GitHub 令牌与 DeepSeek API Key 只保存在本机 localStorage，不会写进代码或仓库。</span>' +
+            '<span class="settings-fold-chevron" aria-hidden="true">' + icon('chevron-right', 18) + '</span>' +
+          '</summary>' +
+          '<div class="settings-body">' +
+            '<h3 class="settings-secret-title">GitHub 令牌</h3>' +
+            '<ol class="sync-steps">' +
+              '<li>打开 <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener noreferrer">github.com/settings/personal-access-tokens/new</a>，新建细粒度个人访问令牌。</li>' +
+              '<li>仓库只勾选 <strong>yoreverse2423/English</strong>。</li>' +
+              '<li>Repository permissions 里把 Contents 设为 Read and write（读写）。</li>' +
+              '<li>生成后粘贴到下方并保存。需要换设备时，在新浏览器里再粘贴一次即可。</li>' +
+            '</ol>' +
+            '<label class="sync-label" for="github-token-input">GitHub 令牌</label>' +
+            secretInputHtml({
+              id: 'github-token-input',
+              placeholder: 'github_pat_…',
+              ariaLabel: 'GitHub 细粒度个人访问令牌',
+              toggleShowLabel: '显示令牌',
+              toggleHideLabel: '隐藏令牌',
+              copySource: 'github'
+            }) +
+            '<p class="sync-token-state" id="github-token-state">' + escapeHtml(tokenSavedText()) + '</p>' +
+            '<div class="button-row">' +
+              '<button class="btn btn-secondary" type="button" data-action="save-github-token">保存令牌</button>' +
+              '<button class="btn btn-ghost" type="button" data-action="clear-github-token">清除令牌</button>' +
+            '</div>' +
+            '<h3 class="settings-secret-title settings-secret-title-divider">DeepSeek API Key</h3>' +
             '<ol class="sync-steps">' +
               '<li>打开 <a href="https://platform.deepseek.com/api_keys" target="_blank" rel="noopener noreferrer">platform.deepseek.com/api_keys</a> 创建密钥。</li>' +
               '<li>粘贴到下方并保存。换设备时需要重新粘贴。</li>' +
@@ -8408,62 +8527,13 @@
               '<button class="btn btn-secondary" type="button" data-action="save-deepseek-key">保存密钥</button>' +
               '<button class="btn btn-ghost" type="button" data-action="clear-deepseek-key">清除密钥</button>' +
             '</div>' +
-            '<label class="sync-label" for="deepseek-model-select">模型</label>' +
-            '<select class="reading-model-select" id="deepseek-model-select" aria-label="DeepSeek 模型">' +
-              DEEPSEEK_MODELS.map(function (model) {
-                const selected = model === readDeepseekModel() ? ' selected' : '';
-                const label = model === DEEPSEEK_DEFAULT_MODEL ? model + '（默认）' : model;
-                return '<option value="' + model + '"' + selected + '>' + label + '</option>';
-              }).join('') +
-            '</select>' +
-            '<p class="sync-hint">默认使用 deepseek-flash。每日阅读生成高考难度的原创短文和四道选择题；设置页「自定义词」也可用同一密钥生成单个词条。</p>' +
           '</div>' +
-        '</section>' +
-
-        '<section class="settings-card" aria-labelledby="custom-title">' +
-          '<div class="settings-card-head">' +
-            '<h2 class="settings-card-title" id="custom-title">自定义词</h2>' +
-            '<p class="settings-card-desc">当前词库共 ' + total + ' 个词，其中自定义词 ' + customCount + ' 个。</p>' +
-          '</div>' +
-          '<div class="settings-body">' +
-            '<div class="custom-generate">' +
-              '<label class="sync-label" for="custom-word-gen-input">用 DeepSeek 生成</label>' +
-              '<div class="custom-generate-row">' +
-                '<input class="sync-token-input custom-generate-input" id="custom-word-gen-input" type="text" autocomplete="off" spellcheck="false" autocapitalize="off" autocorrect="off" placeholder="输入一个英文单词" aria-label="要生成词条的英文单词" value="' + escapeAttr(customWordInput) + '">' +
-                '<button class="btn btn-primary custom-generate-btn" type="button" data-action="generate-custom-word"' + (customWordGenBusy ? ' disabled' : '') + '>' +
-                  icon('sparkle', 17) + (customWordGenBusy ? '生成中…' : '生成') +
-                '</button>' +
-              '</div>' +
-              '<p class="sync-hint">需要联网，并使用上方已保存的 DeepSeek API Key。生成结果先预览，确认后才写入词库。</p>' +
-              (customWordGenError
-                ? '<p class="sync-status is-error" role="alert">' + escapeHtml(customWordGenError) + '</p>'
-                : '') +
-              (customWordDraft ? customWordPreviewHtml(customWordDraft) : '') +
-            '</div>' +
-            '<p class="custom-divider">或手动粘贴</p>' +
-            '<textarea class="custom-textarea" id="custom-words-input" spellcheck="false" placeholder="每行一个词，例如：&#10;serendipity|/ˌserənˈdɪpəti/|n. 意外发现珍奇事物的运气|a happy serendipity; by serendipity"></textarea>' +
-            '<p class="format-hint">每行格式：单词 | 音标 | 释义 | 搭配1;搭配2（后两项可省略）。释义开头可写 n. / v. / adj. 等词性。' +
-              '<code>wander|/ˈwɒndə(r)/|v. 漫步；闲逛|wander around; wander off</code>' +
-            '</p>' +
-            '<div class="button-row">' +
-              '<button class="btn btn-secondary" type="button" data-action="add-custom-words">' + icon('sparkle', 17) + '手动添加到词库</button>' +
-            '</div>' +
-          '</div>' +
-        '</section>' +
-
-        '<section class="settings-card" aria-labelledby="danger-title">' +
-          '<div class="settings-card-head">' +
-            '<h2 class="settings-card-title" id="danger-title">重置</h2>' +
-            '<p class="settings-card-desc">清空学习记录、统计数据与自定义词，并恢复默认设置。</p>' +
-          '</div>' +
-          '<div class="danger-row">' +
-            '<span class="settings-count">操作不可撤销</span>' +
-            '<button class="btn btn-danger btn-small" type="button" data-action="reset-data">' + icon('refresh', 16) + '重置全部数据</button>' +
-          '</div>' +
-        '</section>' +
+        '</details>' +
 
         '<p class="settings-footer">小单词机 · 纯静态本地应用<br>学习记录默认只在本机。同步时令牌只发给 GitHub，不会写入仓库。</p>' +
       '</div>';
+
+    bindSettingsFolds();
   }
 
   /* ---------- 备份导入导出 ---------- */
@@ -8754,7 +8824,7 @@
       return;
     }
     if (!readDeepseekKey()) {
-      showToast('请先在上方「每日阅读 · DeepSeek」保存 API Key。', 'error');
+      showToast('请先在「密钥」里保存 DeepSeek API Key。', 'error');
       return;
     }
 
