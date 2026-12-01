@@ -3230,21 +3230,155 @@
     return { key: 'learning', label: '学习中', className: 'status-learning' };
   }
 
-  function wordMatches(word, query) {
-    if (!query) return true;
-    if (word.w.toLowerCase().includes(query)) return true;
-    if (word.cn.toLowerCase().includes(query)) return true;
-    if (word.pos.toLowerCase().includes(query)) return true;
-    if (word.tag.toLowerCase().includes(query)) return true;
-    if (word.col.some(function (item) {
-      return (item.en + ' ' + item.cn).toLowerCase().includes(query);
-    })) return true;
-    if ((word.ex.en + ' ' + word.ex.cn).toLowerCase().includes(query)) return true;
-    if (word.wf && ['n', 'v', 'adj', 'adv'].some(function (kind) {
-      return Array.isArray(word.wf[kind]) && word.wf[kind].join(' ').toLowerCase().includes(query);
-    })) return true;
-    if ((word.freq || '').toLowerCase().includes(query)) return true;
+  // 搜索结果分档：数字越小越靠前。不低于 LOOSE_CN 的都算“弱命中”，
+  // 英文查询已有强命中时可以直接隐藏，避免例句里的偶然子串占满列表。
+  const SEARCH_RANK = {
+    WORD_EXACT: 100,      // 本词完全等于查询
+    WORD_PREFIX: 200,     // 本词以查询作为完整单词开头（run → run out）
+    FORM_EXACT: 300,      // wf / forms 中某项完全等于查询
+    COL_EXACT: 400,       // 搭配英文完全等于查询
+    COL_WORD: 450,        // 搭配英文里以完整单词出现
+    WORD_CONTAINS: 500,   // 本词包含查询（含 goal 这种纯字母前缀）
+    CN_STRONG: 600,       // 中文释义强命中
+    COL_CN_STRONG: 650,   // 搭配中文强命中
+    LOOSE_CN: 900,        // 释义松散子串
+    LOOSE_COL: 910,       // 搭配松散子串
+    LOOSE_EXAMPLE: 920,   // 只在例句里出现
+    LOOSE_META: 930       // 只在词性 / 标签 / 频次里出现
+  };
+
+  // 搜索字段统一去多余空白并转小写；查询和字段都走这里，避免两套规则。
+  function normalizeSearchText(value) {
+    return toText(value).replace(/\s+/g, ' ').trim().toLowerCase();
+  }
+
+  function isSearchWordChar(ch) {
+    return /[a-z0-9]/.test(ch);
+  }
+
+  // 要求 needle 前后都不是字母/数字，避免 run 命中 strung、setting 命中 upsetting。
+  function containsSearchWholeWord(text, needle) {
+    if (!text || !needle) return false;
+    let from = 0;
+    while (from <= text.length - needle.length) {
+      const index = text.indexOf(needle, from);
+      if (index === -1) return false;
+      const before = index > 0 ? text.charAt(index - 1) : '';
+      const after = index + needle.length < text.length ? text.charAt(index + needle.length) : '';
+      if (!isSearchWordChar(before) && !isSearchWordChar(after)) return true;
+      from = index + 1;
+    }
     return false;
+  }
+
+  function searchQueryHasChinese(query) {
+    return /[\u3400-\u9fff\uf900-\ufaff]/.test(query);
+  }
+
+  function searchQueryLooksEnglish(query) {
+    return /[a-z]/i.test(query) && /^[a-z0-9][a-z0-9\s'’.\-]*$/i.test(query);
+  }
+
+  // 中文释义/搭配按分号、逗号等切段：精确、段首，或两个字以上完整出现在段内，算强命中。
+  function searchTextHasStrongMatch(text, needle, queryIsChinese) {
+    if (!text || !needle) return false;
+    if (!queryIsChinese) return containsSearchWholeWord(text, needle);
+    if (text.indexOf(needle) === -1) return false;
+    if (needle.length >= 2) return true;
+    if (text.indexOf(needle) === 0) return true;
+    const segments = text.split(/[；;，,、/|（）()\[\]【】。.：:\s]+/);
+    for (let index = 0; index < segments.length; index += 1) {
+      if (segments[index].indexOf(needle) === 0) return true;
+    }
+    return false;
+  }
+
+  // 形变逐项比较，绝不把数组 join 后做子串匹配。
+  function searchWordHasExactForm(word, query) {
+    const kinds = ['n', 'v', 'adj', 'adv'];
+    if (word.wf) {
+      for (let index = 0; index < kinds.length; index += 1) {
+        const list = word.wf[kinds[index]];
+        if (!Array.isArray(list)) continue;
+        for (let formIndex = 0; formIndex < list.length; formIndex += 1) {
+          if (normalizeSearchText(list[formIndex]) === query) return true;
+        }
+      }
+    }
+    if (Array.isArray(word.forms)) {
+      for (let index = 0; index < word.forms.length; index += 1) {
+        const item = word.forms[index];
+        if (item && normalizeSearchText(item.w) === query) return true;
+      }
+    }
+    return false;
+  }
+
+  // query 需已 normalizeSearchText；返回 null 表示不匹配。
+  function wordSearchRankNormalized(word, query) {
+    if (!word || !query) return null;
+    const wordText = normalizeSearchText(word.w);
+    const queryIsChinese = searchQueryHasChinese(query);
+
+    if (wordText === query) return SEARCH_RANK.WORD_EXACT;
+    if (wordText.indexOf(query) === 0 && !isSearchWordChar(wordText.charAt(query.length))) {
+      return SEARCH_RANK.WORD_PREFIX;
+    }
+    if (searchWordHasExactForm(word, query)) return SEARCH_RANK.FORM_EXACT;
+
+    const cols = Array.isArray(word.col) ? word.col : [];
+    let colEnRank = null;
+    let colCnStrong = false;
+    let colLoose = false;
+    for (let index = 0; index < cols.length; index += 1) {
+      const item = cols[index] || {};
+      const en = normalizeSearchText(item.en);
+      const cn = normalizeSearchText(item.cn);
+      if (en === query) {
+        colEnRank = SEARCH_RANK.COL_EXACT;
+      } else if (colEnRank !== SEARCH_RANK.COL_EXACT && containsSearchWholeWord(en, query)) {
+        colEnRank = SEARCH_RANK.COL_WORD;
+      }
+      if (queryIsChinese && searchTextHasStrongMatch(cn, query, true)) colCnStrong = true;
+      if ((en + ' ' + cn).indexOf(query) !== -1) colLoose = true;
+    }
+
+    if (colEnRank !== null) return colEnRank;
+    if (wordText.indexOf(query) !== -1) return SEARCH_RANK.WORD_CONTAINS;
+
+    const cn = normalizeSearchText(word.cn);
+    if (searchTextHasStrongMatch(cn, query, queryIsChinese)) return SEARCH_RANK.CN_STRONG;
+    if (colCnStrong) return SEARCH_RANK.COL_CN_STRONG;
+
+    if (cn.indexOf(query) !== -1) return SEARCH_RANK.LOOSE_CN;
+    if (colLoose) return SEARCH_RANK.LOOSE_COL;
+
+    const example = normalizeSearchText(word.ex ? word.ex.en : '') + ' ' +
+      normalizeSearchText(word.ex ? word.ex.cn : '');
+    if (example.indexOf(query) !== -1) return SEARCH_RANK.LOOSE_EXAMPLE;
+
+    const meta = normalizeSearchText(word.pos) + ' ' +
+      normalizeSearchText(word.tag) + ' ' + normalizeSearchText(word.freq);
+    if (meta.indexOf(query) !== -1) return SEARCH_RANK.LOOSE_META;
+    return null;
+  }
+
+  function wordMatches(word, query) {
+    const normalized = normalizeSearchText(query);
+    if (!normalized) return true;
+    return wordSearchRankNormalized(word, normalized) !== null;
+  }
+
+  // 同档内先短词、再字母序，最后按词库原顺序兜底，保证结果稳定。
+  function compareSearchMatches(a, b) {
+    if (a.rank !== b.rank) return a.rank - b.rank;
+    const lengthA = a.word.w.length;
+    const lengthB = b.word.w.length;
+    if (lengthA !== lengthB) return lengthA - lengthB;
+    const wordA = a.word.w.toLowerCase();
+    const wordB = b.word.w.toLowerCase();
+    if (wordA !== wordB) return wordA < wordB ? -1 : 1;
+    return a.index - b.index;
   }
 
   function matchesFilter(statusKey, filter) {
@@ -3407,17 +3541,46 @@
     }
 
     const allWords = getActiveWords();
-    const query = browseQuery.trim().toLowerCase();
+    const query = normalizeSearchText(browseQuery);
     const now = Date.now();
-    const filtered = allWords.filter(function (word) {
+    const matched = [];
+
+    allWords.forEach(function (word, index) {
       const status = getStatusInfo(word, now);
       const bookOk = browseBookFilter === 'all' || (word.book || '') === browseBookFilter;
       const unitOk = browseUnitFilter === 'all' || (word.unit || '') === browseUnitFilter;
       const groupOk = browseGroupFilter === 'all' || isWordInUserGroup(word, browseGroupFilter);
       const freqOk = browseFreqFilter === 'all' || word.freq === browseFreqFilter;
-      return bookOk && unitOk && groupOk && freqOk && matchesFilter(status.key, browseFilter) && wordMatches(word, query);
+      if (!(bookOk && unitOk && groupOk && freqOk && matchesFilter(status.key, browseFilter))) return;
+      if (!query) {
+        matched.push({ word: word, rank: 0, index: index });
+        return;
+      }
+      const rank = wordSearchRankNormalized(word, query);
+      if (rank !== null) matched.push({ word: word, rank: rank, index: index });
     });
-    const groupByFreq = browseFilter === 'mastered' && browseFreqFilter === 'all';
+
+    // 有查询时按相关度排序，频次分组让位于相关度；空查询仍保持词库原顺序。
+    const groupByFreq = !query && browseFilter === 'mastered' && browseFreqFilter === 'all';
+    let filtered;
+    if (query) {
+      // 英文查询已有第 1–4 档强命中时，隐藏只在例句/松散子串里出现的弱命中。
+      const hasStrongEnglishHit = matched.some(function (item) {
+        return item.rank < SEARCH_RANK.CN_STRONG;
+      });
+      const hideLoose = searchQueryLooksEnglish(query) && query.length >= 2 && hasStrongEnglishHit;
+      const relevant = hideLoose ? matched.filter(function (item) {
+        return item.rank < SEARCH_RANK.LOOSE_CN;
+      }) : matched;
+      filtered = relevant.sort(compareSearchMatches).map(function (item) {
+        return item.word;
+      });
+    } else {
+      filtered = matched.map(function (item) {
+        return item.word;
+      });
+    }
+
     let ordered = filtered;
     if (groupByFreq) {
       const groupRank = { '高': 0, '中': 1, '低': 2, '': 3 };
@@ -8476,7 +8639,7 @@
           '</summary>' +
           '<div class="settings-body">' +
             '<a class="btn btn-primary btn-block watch-download-btn" href="downloads/xiaodancici-watch-armeabi-v7a.apk" download>' + icon('download', 17) + '下载 Watch 版 APK（armeabi-v7a）</a>' +
-            '<p class="watch-download-hint">已签名 APK · v1.0.25 · 仅含 armeabi-v7a · 适合 OPPO Watch 3 等 32 位手表</p>' +
+            '<p class="watch-download-hint">已签名 APK · v1.0.26 · 仅含 armeabi-v7a · 适合 OPPO Watch 3 等 32 位手表</p>' +
           '</div>' +
         '</details>' +
 
